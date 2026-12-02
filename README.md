@@ -111,9 +111,12 @@ encodes to them; they must be inserted as IDs.
 
 ## Roadmap
 
-Tracked as GitHub issues: Triton fused kernels for throughput, chat features (tokenizer, renderer, reasoning and tool-call parsers),
-a FastAPI/uvicorn inference server, CUDA-graph-style capture or `torch.compile`, MXFP8 activations, an accuracy
-evaluation against the reference, long-context validation, multi-node and batch-job deployment, CI tests, and faster loading.
+| Area | Issues |
+|---|---|
+| Throughput | [#1 Triton fused kernels](../../issues/1) · [#4 graph capture / torch.compile](../../issues/4) · [#11 speculative decoding (Ergo-dspark)](../../issues/11) · [#12 benchmark & profiling harness](../../issues/12) |
+| Features | [#2 tokenizer, chat template, reasoning/tool parsers](../../issues/2) · [#3 FastAPI/uvicorn server](../../issues/3) |
+| Fidelity | [#5 MXFP8 activations](../../issues/5) · [#6 accuracy validation](../../issues/6) · [#7 long-context validation](../../issues/7) |
+| Ops | [#8 PBS jobs & multi-node](../../issues/8) · [#9 startup time](../../issues/9) · [#10 CPU tests & CI](../../issues/10) · [#13 upstream to vLLM](../../issues/13) |
 
 ## Credits and license
 
