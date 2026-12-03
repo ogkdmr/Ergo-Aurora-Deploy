@@ -68,7 +68,12 @@ def ergo_config() -> ParserEngineConfig:
 class ErgoParser(ParserEngine):
     def __init__(self, tokenizer, tools=None, **kwargs) -> None:
         kwargs.setdefault("parser_engine_config", ergo_config())
-        self._prompt_state: ParserState | None = None
+        # The server's non-streaming path calls parse() without the prompt, so learn
+        # "thinking off" (prompt ends in <ctrl2>: output starts as content) from the
+        # request's chat_template_kwargs, as vLLM's gemma4/nemotron_v3 parsers do.
+        chat_kwargs = kwargs.get("chat_template_kwargs") or {}
+        thinking_off = chat_kwargs.get("enable_thinking", True) is False
+        self._prompt_state: ParserState | None = ParserState.CONTENT if thinking_off else None
         super().__init__(tokenizer, tools, **kwargs)
 
     def adjust_initial_state_from_prompt(self, prompt_token_ids: Sequence[int]) -> None:

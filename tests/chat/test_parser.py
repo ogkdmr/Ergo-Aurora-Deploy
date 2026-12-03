@@ -49,12 +49,14 @@ def _parse(parser, tokenizer, ids, request):
     return reasoning, content, [{"name": c.name, "arguments": c.arguments} for c in tool_calls or []]
 
 
-def _registered_parser(tokenizer, request):
-    """What `--reasoning-parser ergo --tool-call-parser ergo --enable-auto-tool-choice` builds."""
+def _registered_parser(tokenizer, request, chat_template_kwargs=None):
+    """What `--reasoning-parser ergo --tool-call-parser ergo --enable-auto-tool-choice` builds,
+    constructed the way vLLM's chat-completions server does (with the request's
+    chat_template_kwargs)."""
     from vllm.parser.parser_manager import ParserManager
 
     cls = ParserManager.get_parser(tool_parser_name="ergo", reasoning_parser_name="ergo", enable_auto_tools=True)
-    parser = cls(tokenizer, request.tools)
+    parser = cls(tokenizer, request.tools, chat_template_kwargs=chat_template_kwargs or {})
     parser.adjust_request(request)
     assert request.skip_special_tokens is False  # CONTROL pieces must reach the parser
     return parser
@@ -128,15 +130,16 @@ def test_registered_parsers_split_reasoning_content_and_calls(ergo, streaming):
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_registered_parsers_thinking_off(ergo, streaming):
-    """With `enable_thinking=False` the prompt ends in `<ctrl2>`: everything is content."""
+    """With `enable_thinking=False` the prompt ends in `<ctrl2>`: everything is content.
+    Non-streaming `parse()` never sees the prompt in the server, so the parser must learn
+    it from chat_template_kwargs (regression: job 9158521 returned content=None)."""
     request = _request()
-    parser = _registered_parser(ergo, request)
+    parser = _registered_parser(ergo, request, {"enable_thinking": False})
     ids = ids_of(ergo, "126", 100)
     prompt = ids_of(ergo, "\nAssistant", 0, 1, 2)
     if streaming:
         reasoning, content, calls = _stream(parser, ergo, ids, request, prompt)
     else:
-        parser.reasoning_parser.adjust_initial_state_from_prompt(prompt)
         reasoning, content, calls = _parse(parser, ergo, ids, request)
     assert (reasoning or "", content, calls) == ("", "126", [])
 
