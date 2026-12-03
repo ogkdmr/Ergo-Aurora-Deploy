@@ -12,7 +12,8 @@
 # -> ExaForge tool-call smoke -> [headless agents, first variant only, AGENTS=1] -> ExaForge
 # shared-prefix load test (BENCH_LEVELS) -> long-context KV probe (scripts/kv_probe.py,
 # KV_LEN x KV_LEVELS) -> /metrics snapshot. A variant whose server dies is skipped.
-# Variants: eager | graphs (XPU decode graphs) | graphs_fp8kv (+ --kv-cache-dtype fp8).
+# Variants: eager | fp8kv (--kv-cache-dtype fp8) | graphs (XPU decode graphs) |
+#   graphs_long (graphs + one ~22K-token request: the long-context hang repro) | graphs_fp8kv.
 # Results: logs/serve/<jobid>/<variant>/ (summary.txt at the top level first).
 REPO=${PBS_O_WORKDIR:-${0:A:h:h}}
 cd $REPO
@@ -36,43 +37,67 @@ if [[ ${TESTS:-1} == 1 ]]; then
 fi
 
 
-run_variant() {  # $1 = variant name; uses ERGO_GRAPHS and EXTRA
+has_step() { [[ " ${STEPS} " == *" $1 "* ]]; }
+
+run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, EXTRA and STEPS
   local v=$1 V=$OUT/$1; mkdir -p $V
   step "[$v] vllm serve (ERGO_GRAPHS=$ERGO_GRAPHS ${EXTRA[*]})"
-  PORT=8000 scripts/serve_ergo.sh $EXTRA > $V/serve.log 2>&1 &
-  SPID=$!
+  PORT=8000 setsid scripts/serve_ergo.sh $EXTRA > $V/serve.log 2>&1 &
+  SPID=$!   # session and process-group leader: stop_server kills the whole group
   local t0=$SECONDS
   until curl -sf localhost:8000/health >/dev/null 2>&1; do
     sleep 10
-    kill -0 $SPID 2>/dev/null || { echo "[$v] SERVER DIED (see $v/serve.log)" | tee -a $S; return 1; }
-    (( SECONDS - t0 > 1800 )) && { echo "[$v] HEALTH TIMEOUT" | tee -a $S; kill $SPID; return 1; }
+    kill -0 $SPID 2>/dev/null || { echo "[$v] SERVER DIED (see $v/serve.log)" | tee -a $S; stop_server; return 1; }
+    (( SECONDS - t0 > 1800 )) && { echo "[$v] HEALTH TIMEOUT" | tee -a $S; stop_server; return 1; }
   done
   echo "[$v] healthy after $((SECONDS - t0)) s" | tee -a $S
   grep -h -E "GPU KV cache size|Maximum concurrency|CUDAGraph memory" $V/serve.log | sed 's/^.*\] //' | sort -u | head -4 >> $S
 
+  if has_step probe; then
   step "[$v] probe_api (chat / responses / messages)"
   python3 scripts/probe_api.py http://localhost:8000 --out $V/probe_api.json > $V/probe_api.log 2>&1
   grep -E "^(PASS|FAIL)" $V/probe_api.log | cut -c1-150 >> $S
-
   step "[$v] ExaForge vllm_probe smoke"
   python3 $EXAFORGE/scripts/vllm_probe.py smoke http://localhost:8000 ergo > $V/exaforge_smoke.log 2>&1
   echo "exit $?" >> $S
+  fi
 
-  if [[ ${AGENTS:-1} == 1 && $v == $VARIANTS[1] ]]; then run_agents $V; fi
+  if [[ ${AGENTS:-1} == 1 && $v == $VARIANTS[1] ]]; then run_agents $V; fi   # first variant only
 
+  if has_step bench; then
   step "[$v] ExaForge vllm_probe bench (shared-prefix, 3000-token prompts, levels ${BENCH_LEVELS:-1,8,32,64})"
   python3 $EXAFORGE/scripts/vllm_probe.py bench http://localhost:8000 ergo --levels ${BENCH_LEVELS:-1,8,32,64} \
       --max-tokens 256 --prompt-tokens 3000 > $V/exaforge_bench.log 2>&1
   grep -o '{"concurrency".*' $V/exaforge_bench.log | cut -c1-140 >> $S
+  fi
 
+  if has_step kvlong; then   # minimal long-context repro: one ~22K-token request
+    step "[$v] kv_probe single long request (22000 tokens)"
+    timeout 900 python3 scripts/kv_probe.py http://localhost:8000 --len 22000 --levels 1 \
+        --out $V/kv_long.jsonl > $V/kv_long.log 2>&1
+    echo "exit $? $(cat $V/kv_long.jsonl 2>/dev/null | cut -c1-200)" >> $S
+  fi
+  if has_step kv; then
   step "[$v] kv_probe (${KV_LEN:-60000}-token contexts x ${KV_LEVELS:-1,16})"
   python3 scripts/kv_probe.py http://localhost:8000 --len ${KV_LEN:-60000} --levels ${KV_LEVELS:-1,16} \
       --out $V/kv_probe.jsonl > $V/kv_probe.log 2>&1
   cat $V/kv_probe.jsonl 2>/dev/null | cut -c1-200 >> $S
+  fi
 
   curl -s localhost:8000/metrics > $V/metrics.txt
   grep -E "^vllm:(prefix_cache_(hits|queries)_total|num_preemptions_total)" $V/metrics.txt >> $S
-  kill $SPID; wait $SPID 2>/dev/null; sleep 20   # let oneCCL/Level Zero release the devices
+  stop_server
+}
+
+stop_server() {  # bounded: SIGTERM the server's process group, SIGKILL after 60 s
+  kill -TERM -- -$SPID 2>/dev/null
+  local i; for i in {1..30}; do kill -0 -- -$SPID 2>/dev/null || break; sleep 2; done
+  if kill -0 -- -$SPID 2>/dev/null; then
+    echo "server group $SPID ignored SIGTERM for 60 s; SIGKILL" | tee -a $S
+    kill -KILL -- -$SPID 2>/dev/null; sleep 5
+  fi
+  pkill -KILL -u $USER -f 'vllm serve|vllm.entrypoints|VLLM::' 2>/dev/null   # stragglers outside the group
+  sleep 20   # let oneCCL/Level Zero release the devices
 }
 
 run_agents() {  # $1 = variant dir
@@ -105,9 +130,11 @@ run_agents() {  # $1 = variant dir
 VARIANTS=(${=VARIANTS:-eager})
 for v in $VARIANTS; do
   case $v in
-    eager)        ERGO_GRAPHS=0; EXTRA=();;
-    graphs)       ERGO_GRAPHS=1; EXTRA=();;
-    graphs_fp8kv) ERGO_GRAPHS=1; EXTRA=(--kv-cache-dtype fp8);;
+    eager)        ERGO_GRAPHS=0; EXTRA=(); STEPS="probe kv";;
+    fp8kv)        ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;
+    graphs)       ERGO_GRAPHS=1; EXTRA=(); STEPS="probe bench kv";;
+    graphs_long)  ERGO_GRAPHS=1; EXTRA=(); STEPS="probe kvlong";;   # long-context hang repro
+    graphs_fp8kv) ERGO_GRAPHS=1; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;
     *) echo "unknown variant $v" | tee -a $S; continue;;
   esac
   export ERGO_GRAPHS
