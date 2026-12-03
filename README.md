@@ -158,6 +158,17 @@ There is no BOS token. `<ctrl0>`=7 starts a turn, `<ctrl1>`/`<ctrl2>` (8/9) open
 wrap tool calls, and `<ctrl100>`=248 ends a turn. Stop on 248 and `<eos>`=1. These are SentencePiece CONTROL pieces, so text never
 encodes to them; they must be inserted as IDs.
 
+### Chat path (opt-in, `--chat`)
+
+The plugin also registers, under the name `ergo`, a SentencePiece `ErgoTokenizer`, a chat renderer that encodes messages
+straight to the token IDs above (default system prompt, `enable_thinking=False`, tools, reasoning and tool-call history,
+tool results in call order), and reasoning / tool-call parsers (`--reasoning-parser ergo --tool-call-parser ergo`).
+`tokenizer_mode` switches to `ergo` automatically for `ErgoForCausalLM`, so `LLM.chat` works without `skip_tokenizer_init`.
+`scripts/run_ergo.py --chat [--no-thinking]` uses it; pass `SamplingParams(skip_special_tokens=False)` so the parser sees the
+CONTROL pieces. Not ported from the upstream PR: xgrammar structural tags (forced `tool_choice`), strict-thinking logits
+processor, structured outputs with this tokenizer. History tool-call arguments given as strings are re-serialized compactly
+(as upstream does), where `chat_template.jinja` pastes them verbatim. CPU tests: `tests/chat/`.
+
 ## Gotchas
 
 - The `vllm_env` conda env under `FRAME-IDP/.../miniforge3/envs` is empty. Use `module load frameworks` (2026.1.0: vLLM
