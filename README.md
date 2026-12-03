@@ -16,7 +16,7 @@ is NVIDIA-only. This repo provides an out-of-tree vLLM plugin that runs Ergo on 
 | Weights per tile (stage 0) | 47.6 GiB |
 | KV cache per tile | 9.27 GiB → 411,665 tokens total (25× concurrency at 16K context) |
 | Startup (load + profile) | 520–640 s cold; ≈150–190 s when the weights are already in the node's page cache |
-| Decode, 1 request | 11.1 tok/s (90 ms/token) with the Triton kernels; 6.2 tok/s with the torch reference path |
+| Decode, 1 request | 11.1 tok/s (90 ms/token) with the Triton kernels, ≈15 tok/s (65 ms) with decode graphs; 6.2 tok/s with the torch reference path |
 | Decode, 32 concurrent requests | 163 tok/s aggregate (Triton); 120 tok/s (torch) |
 | MoE kernel vs. PyTorch reference | relative error ≈ 4e-3, cosine 0.99999 |
 
@@ -105,6 +105,40 @@ graph capture / `torch.compile` ([#4](../../issues/4)) the next lever, rather th
 - *TP=2 × PP=6* (TP all-reduces inside one GPU's two tiles): worse (B=1 95.0 ms, B=32 103.6 tok/s). More pipeline stages
   hurt batched decode more than the cheaper intra-GPU all-reduce helps. Reproduce with variant `triton_tp2`.
 
+### Decode graphs (XPU graph capture, #4)
+
+vLLM can record each decode step as one XPU graph and replay it, which removes per-kernel launch overhead. It works with
+this plugin: the Triton kernels, the MXFP4 grouped GEMMs and the oneCCL all-reduces all capture and replay correctly.
+It stays opt-in (`bench.py --graph-sizes 1,2,4,8,16,32`):
+
+```bash
+export VLLM_XPU_ENABLE_XPU_GRAPH=1      # off by default in this vLLM build
+# LLM(..., enforce_eager=False, compilation_config={"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY",
+#                                                  "cudagraph_capture_sizes": [1, 2, 4, 8, 16, 32]})
+# vllm serve: drop --enforce-eager and pass the same dict via --compilation-config '{...}'
+```
+
+Measured on one node, same job for each comparison (jobs 9158151 and 9158333):
+
+| | B=1 ITL | B=8 tok/s | B=32 tok/s | Extra startup | Graph memory/tile |
+|---|---|---|---|---|---|
+| eager (Triton) | 82.5 / 99.9 ms | 67.9 / 62.1 | 162.5 / 163.1 | — | — |
+| **graphs, sizes 1–32** | **65.4 / 64.6 ms** | 67.0 / 66.5 | 155.7 / 153.0 | ≈ +1 min | 0.29 GiB |
+| graphs, sizes 1–8 | — / 64.9 ms | — / 64.5 | — / 118.5 | | 0.11 GiB |
+
+- Graphs cut batch-1 inter-token latency by 1.26–1.55×. They are about even at batch 8 and 4–6% slower at batch 32.
+  With few active sequences per endpoint, which is typical when most agents are waiting on tools, they help. For pure
+  high-batch throughput, eager is marginally better.
+- Capturing only small batch sizes (1–8) made batch 32 much slower (118 vs. 163 tok/s), even though batches above the
+  largest captured size should fall back to eager. The cause is unknown, so capture every size up to `max_num_seqs`.
+- `FULL_DECODE_ONLY` needs no `torch.compile` (compilation mode 0, `TORCH_COMPILE_DISABLE=1`); prefill runs eagerly.
+  Piecewise graphs would need `@support_torch_compile` on the model, which hasn't been tried.
+- Batch-1 eager latency varies between nodes (82–100 ms), so compare variants within one job.
+
+**Determinism.** Greedy outputs are not bit-reproducible, even run-to-run in eager mode: three eager runs of the same
+code diverged at tokens 9, 9 and 28, likely from all-reduce ordering. Graph runs diverge from eager runs similarly. All
+outputs were coherent and on-task. A logprob-level comparison is tracked in #6.
+
 ### Reproducing
 
 ```bash
@@ -113,6 +147,8 @@ graph capture / `torch.compile` ([#4](../../issues/4)) the next lever, rather th
 qsub -A <project> -v VARIANTS="torch triton",PROFILE=0,TESTS=1 scripts/pbs_bench.sh   # -> logs/bench/<jobid>/
 # With a torch-profiler window per variant (adds ERGO_PROFILE_SCOPES=1 ranges), then summarize one rank:
 qsub -A <project> -v VARIANTS=triton,PROFILE=1 scripts/pbs_bench.sh
+# Eager vs. decode graphs (variants: torch, triton, triton_tp2, graph, graph_small):
+qsub -A <project> -v VARIANTS="triton graph" scripts/pbs_bench.sh
 python scripts/profile_summary.py logs/bench/<jobid>/profile_triton/dp0_pp0_tp0_*.pt.trace.json.gz
 # Any entry point as a batch job:
 qsub -A <project> -v CMD="scripts/run_ergo.py --max-tokens 1024",TESTS=1 scripts/pbs_run.sh   # -> logs/run/<jobid>/
@@ -172,8 +208,9 @@ encodes to them; they must be inserted as IDs.
 
 | Area | Issues |
 |---|---|
-| Throughput | [#1 Triton fused kernels](../../issues/1) (first round done, see Performance) · [#4 graph capture / torch.compile](../../issues/4) · [#11 speculative decoding (Ergo-dspark)](../../issues/11) · [#12 benchmark & profiling harness](../../issues/12) |
-| Features | [#2 tokenizer, chat template, reasoning/tool parsers](../../issues/2) · [#3 FastAPI/uvicorn server](../../issues/3) |
+| Throughput | [#1 Triton fused kernels](../../issues/1) (first round done, see Performance) · [#4 graph capture / torch.compile](../../issues/4) (decode graphs done; torch.compile open) · [#11 speculative decoding (Ergo-dspark)](../../issues/11) · [#12 benchmark & profiling harness](../../issues/12) |
+| Features | [#2 tokenizer, chat template, reasoning/tool parsers](../../issues/2) · [#3 `vllm serve` for agent harnesses (OpenAI Chat/Responses, Anthropic Messages)](../../issues/3) |
+| Agent serving | [#15 agent-workload benchmark](../../issues/15) · [#16 two-node endpoints (TP=4 × PP=6)](../../issues/16) · [#17 FP8 KV cache](../../issues/17) · [#14 pip-installable plugin](../../issues/14) |
 | Fidelity | [#5 MXFP8 activations](../../issues/5) · [#6 accuracy validation](../../issues/6) · [#7 long-context validation](../../issues/7) |
 | Ops | [#8 PBS jobs & multi-node](../../issues/8) · [#9 startup time](../../issues/9) · [#10 CPU tests & CI](../../issues/10) · [#13 upstream to vLLM](../../issues/13) |
 
