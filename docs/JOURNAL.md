@@ -109,3 +109,29 @@ plugin, kernels and serving recipe.
   - ExaForge `vllm_probe.py smoke`;
   - headless OpenClaude and Claude Code;
   - ExaForge's shared-prefix load test at concurrency 1–64.
+
+## 2026-12-03: `vllm serve` end to end for agent harnesses (job 9158521)
+- **Ran** `scripts/pbs_serve_probe.sh` on branch `chat-features`.
+  - pytest on GPU: **95 passed**.
+  - `vllm serve` healthy after 560 s, loading from Lustre.
+- **`scripts/probe_api.py`: everything passes except one check.**
+  - Chat Completions: answer in `content`, reasoning separate (non-streaming and streaming), tool call, multi-turn tool loop.
+  - Responses (Codex): text, `function_call`.
+  - Messages (Claude Code): thinking + text blocks, `tool_use`, SSE stream.
+  - **FAIL `enable_thinking=false` (non-streaming): `content` came back null.** The server calls the parser's non-streaming `parse()` without the prompt, so the parser started in the reasoning state. Fixed on the branch (8c8e05a) by reading `enable_thinking` from the `chat_template_kwargs` the server passes, as vLLM's gemma4/nemotron parsers do. The CPU test had hidden the bug, because it called `adjust_initial_state_from_prompt` by hand. The test now builds the parser exactly like the server. Needs a node re-check.
+- **ExaForge `vllm_probe.py smoke`:** streaming and non-streaming tool calls PASS.
+- **Headless agents:** both completed a 2-turn Bash task and answered `391`.
+  - OpenClaude via `OPENAI_BASE_URL`.
+  - Claude Code via `ANTHROPIC_BASE_URL=http://localhost:8000` with an isolated HOME. Its only output was a harmless `unrecognized_model` warning.
+- **ExaForge shared-prefix load test** (3000-token prompts, 256 new tokens, eager):
+
+  | concurrency | aggregate tok/s | per request tok/s |
+  |---|---|---|
+  | 1 | 10.8 | 10.8 |
+  | 8 | 69.5 | 9.0 |
+  | 32 | 182 | 5.9 |
+  | 64 | 297 | 4.8 |
+
+  97% prefix-cache hits, 0 preemptions. Throughput keeps rising past 32 concurrent, so `max_num_seqs=64` is worthwhile.
+- **Node facts:** `/tmp` and `/dev/shm` are separate **504 GB tmpfs** mounts sharing **1134 GB RAM**, so the 626 GB checkpoint can't be staged to `/tmp` alone. Multi-target staging is proposed in ExaForge #18 and passed to the Aegis branch. 2-node endpoints would need only about 313 GB per node.
+- **Next:** re-check `no_thinking` on a node, then merge `chat-features`. After that, the pip package (#14), the agent-workload bench (#15) with FP8 KV (#17), and the allocator check (#7).
