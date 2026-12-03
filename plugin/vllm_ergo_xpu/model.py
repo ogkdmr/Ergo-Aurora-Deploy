@@ -28,6 +28,7 @@ from vllm.model_executor.models.interfaces import SupportsPP
 from vllm.model_executor.models.utils import PPMissingLayer, make_layers
 from vllm.sequence import IntermediateTensors
 
+from . import ops
 from .moe import ErgoMoE
 from .ops import InterleavedRope, relu2, residual_coefficients, residual_norm, rms_norm, scope
 
@@ -78,6 +79,12 @@ class ErgoAttention(nn.Module):
     def _qk_norm_rope(self, positions, qkv):
         """Per-head RMSNorm of q and k, then RoPE on local layers. Returns
         contiguous q [T, nh*D], k [T, nkv*D] in the model dtype."""
+        cos, sin = self.rope.tables(qkv.device) if self.rope is not None else (None, None)
+        if ops.USE_TRITON:
+            from .triton_ops import qk_norm_rope
+
+            return qk_norm_rope(qkv, self.nh, self.nkv, self.head_dim, self.q_norm_weight,
+                                self.k_norm_weight, self.eps, positions, cos, sin)
         T = qkv.shape[0]
         q, k = qkv[:, :self.q_size], qkv[:, self.q_size:self.q_size + self.kv_size]
         q = rms_norm(q.reshape(T, self.nh, self.head_dim), self.q_norm_weight, self.eps)

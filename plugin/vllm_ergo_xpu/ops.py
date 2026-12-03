@@ -6,6 +6,9 @@ import os
 import torch
 
 _SCOPES = os.environ.get("ERGO_PROFILE_SCOPES", "0") == "1"
+# Fused Triton kernels (triton_ops.py) instead of the eager torch ops below.
+# On by default; ERGO_TRITON=0 selects the torch reference path.
+USE_TRITON = os.environ.get("ERGO_TRITON", "1") == "1"
 
 
 def scope(name: str):
@@ -65,7 +68,7 @@ def residual_coefficients(scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     return s, r
 
 
-def residual_norm(branch, residual, post_w, branch_coef, residual_coef, next_w, eps,
+def residual_norm_torch(branch, residual, post_w, branch_coef, residual_coef, next_w, eps,
                   out_dtype, shared=None, shared_scale=None):
     """One Ergo sublayer boundary (see vLLM PR #71117 ops/norm.py).
 
@@ -83,3 +86,8 @@ def residual_norm(branch, residual, post_w, branch_coef, residual_coef, next_w, 
         return residual, None
     return residual, rms_norm(residual, next_w, eps).to(out_dtype)
 
+
+if USE_TRITON:
+    from .triton_ops import residual_norm  # noqa: E402,F401
+else:
+    residual_norm = residual_norm_torch

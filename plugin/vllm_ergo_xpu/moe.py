@@ -20,6 +20,7 @@ from vllm.distributed import (
 )
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 
+from . import ops
 from .ops import relu2, rms_norm, scope
 
 
@@ -78,8 +79,10 @@ class ErgoXpuFusedMoe:
         act = torch.empty_like(gemm1_out)
         m.act_func(act, gemm1_out)
         del gemm1_out
-        # zeros: rows for non-local routes are never written by the GEMM.
-        gemm2_out = torch.zeros((n_in, hidden_size), dtype=hidden_states.dtype, device=dev)
+        # Rows of non-local routes are never written by the GEMM: the torch
+        # path needs them zeroed, the Triton gather skips them via expert_map.
+        alloc = torch.empty if ops.USE_TRITON else torch.zeros
+        gemm2_out = alloc((n_in, hidden_size), dtype=hidden_states.dtype, device=dev)
         torch.ops._xpu_C.cutlass_grouped_gemm_interface(
             ptr_A=act, ptr_A_scale=None, ptr_B=m.w2,
             ptr_B_scale=m.gemm2_wei_scales, ptr_bias=None, ptr_D=gemm2_out,
@@ -87,6 +90,12 @@ class ErgoXpuFusedMoe:
             num_experts=m.num_experts)
         del act
         with scope("moe_expert_norm_gather"):
+            if ops.USE_TRITON:
+                from .triton_ops import expert_norm_gather
+
+                return expert_norm_gather(gemm2_out, self.norm_scale, topk_weights,
+                                          topk_ids, m.expert_map, unperm_to_perm,
+                                          self.eps, hidden_states.dtype)
             return self._norm_gather(gemm2_out, rows_per_expert, topk_weights,
                                      unperm_to_perm, hidden_states)
 
@@ -189,6 +198,13 @@ class ErgoMoE(nn.Module):
     def route(self, x: torch.Tensor):
         """DeepSeek-V3 style sigmoid routing with selection bias, renormalized
         top-k, then the routed scaling factor."""
+        if ops.USE_TRITON:
+            from .triton_ops import route
+
+            if getattr(self, "_gate_f32", None) is None:
+                self._gate_f32 = self.gate_weight.float()
+            logits = torch.matmul(x.float(), self._gate_f32.t())
+            return route(logits, self.router_bias, self.top_k, self.scaling)
         logits = torch.matmul(x.float(), self.gate_weight.float().t())
         scores = torch.sigmoid(logits)
         _, ids = torch.topk(scores + self.router_bias, self.top_k, dim=-1, sorted=False)
