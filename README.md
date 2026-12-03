@@ -6,7 +6,7 @@ MXFP4) on a **single ALCF Aurora node** (12 Intel PVC tiles × 64 GB = 768 GB) w
 The vLLM on Aurora has no Ergo support. Upstream support ([vLLM PR #71117](https://github.com/vllm-project/vllm/pull/71117))
 is NVIDIA-only. This repo provides an out-of-tree vLLM plugin that runs Ergo on Intel XPU.
 
-**Status:** works end to end (offline generation, eager mode). It is not yet an OpenAI-compatible server, and it is not tuned. See [Roadmap](#roadmap).
+**Status:** works end to end (offline generation, eager mode), with fused Triton kernels for decode. It is not yet an OpenAI-compatible server. See [Performance](#performance) and [Roadmap](#roadmap).
 
 ## Results (one Aurora node, Dec 2026)
 
@@ -15,9 +15,9 @@ is NVIDIA-only. This repo provides an out-of-tree vLLM plugin that runs Ergo on 
 | Layout | TP=4 × PP=3 (12 tiles), experts sharded 4-way (EP) inside each stage |
 | Weights per tile (stage 0) | 47.6 GiB |
 | KV cache per tile | 9.27 GiB → 411,665 tokens total (25× concurrency at 16K context) |
-| Startup (load + profile) | 636 s (weight loading ≈ 418 s) |
-| Decode, 1 request | 6.2 tok/s |
-| Decode, 32 concurrent requests | 135 tok/s aggregate |
+| Startup (load + profile) | 520–640 s cold; ≈150–190 s when the weights are already in the node's page cache |
+| Decode, 1 request | 11.1 tok/s (90 ms/token) with the Triton kernels; 6.2 tok/s with the torch reference path |
+| Decode, 32 concurrent requests | 163 tok/s aggregate (Triton); 120 tok/s (torch) |
 | MoE kernel vs. PyTorch reference | relative error ≈ 4e-3, cosine 0.99999 |
 
 Outputs are coherent: the model reasons and then answers correctly. Examples: "84·3/2" → `126`; it writes a correct
@@ -48,7 +48,8 @@ Ergo architecture, from `config.json` and the upstream PR:
 |---|---|
 | `plugin/vllm_ergo_xpu/__init__.py` | Plugin entry point. Registers `ErgoConfig` with transformers/vLLM and `ErgoForCausalLM` with vLLM. |
 | `plugin/vllm_ergo_xpu/config.py` | `ErgoConfig` (copied from the upstream PR). |
-| `plugin/vllm_ergo_xpu/ops.py` | Plain-PyTorch FP32 versions of upstream's fused CUDA/Triton ops: RMSNorm, ReLU², interleaved RoPE, the residual-norm boundary. |
+| `plugin/vllm_ergo_xpu/ops.py` | Plain-PyTorch FP32 reference versions of upstream's fused CUDA/Triton ops: RMSNorm, ReLU², interleaved RoPE, the residual-norm boundary. Also the `ERGO_TRITON` switch and the `ERGO_PROFILE_SCOPES` profiler ranges. |
+| `plugin/vllm_ergo_xpu/triton_ops.py` | Fused Triton kernels (used by default): residual-norm boundary, QK-norm + RoPE, per-expert norm + top-k gather, router. |
 | `plugin/vllm_ergo_xpu/moe.py` | MoE on the XPU MXFP4 grouped-GEMM kernel (`vllm_xpu_kernels.XpuFusedMoe`), with the per-expert norm inserted before `moe_gather`. Also does manual EP and the routing. |
 | `plugin/vllm_ergo_xpu/model.py` | Model and decoder layers, with pipeline-parallel support. Only the FP32 residual crosses stages. Includes a rank-local weight loader. |
 | `plugin/vllm_ergo_xpu-0.1.dist-info/` | Entry-point metadata. Putting `plugin/` on `PYTHONPATH` is enough; no `pip install` needed. |
@@ -65,6 +66,61 @@ Key implementation details:
 - **Deliberate numerical deviations from the reference:** expert activations are BF16, where the reference uses MXFP8;
   the router GEMM is FP32; logits are BF16 (the reference uses an FP32 head).
 
+## Performance
+
+All numbers are from one Aurora node at TP=4 × PP=3, eager mode, BF16 activations, with synthetic 128-token prompts,
+greedy decoding and 128 new tokens (`scripts/bench.py`, job 9157644). ITL is inter-token latency.
+
+| Variant | B=1 ITL | B=1 tok/s | B=8 tok/s | B=32 tok/s | TTFT 2K / 8K prompt |
+|---|---|---|---|---|---|
+| torch reference (`ERGO_TRITON=0`) | 161.5 ms | 6.2 | 41.2 | 120.0 | 2.44 / 3.83 s |
+| **Triton kernels (default)** | **90.4 ms** | **11.1** | **67.5** | **163.4** | **1.63 / 2.49 s** |
+| speedup | 1.79× | | 1.64× | 1.36× | 1.50 / 1.54× |
+
+End-to-end check at this commit with defaults (`scripts/run_ergo.py`, job 9157850): 29/29 tests pass, outputs are
+coherent, single-stream decode runs at 11.7 tok/s (6.2 before), and the 32-request batch at 181.5 tok/s (134.7 before).
+
+**What the kernels fuse** (`plugin/vllm_ergo_xpu/triton_ops.py`). Each one replaces a chain of 10–20 eager ops:
+
+| Kernel | Replaces | Calls per token |
+|---|---|---|
+| `residual_norm` | shared-expert RMSNorm + add, post-norm, gated residual `σ(s)·b + √(1−σ(s)²)·r`, next-layer input norm | 128 |
+| `qk_norm_rope` | per-head Q/K RMSNorm, interleaved RoPE (FP32), BF16 cast; writes contiguous q/k | 64 |
+| `expert_norm_gather` | `searchsorted` expert-id recovery, per-expert-scale gather, RMSNorm, BF16 rounding, `moe_gather`; also drops the GEMM2 zero-fill | 63 |
+| `route` | sigmoid, selection bias, top-8, renormalize, ×2√2 (the gate weight is cast to FP32 once instead of on every call) | 63 |
+
+The kernels keep the reference's FP32 math and BF16 rounding points. `tests/test_triton_ops.py` checks each one against the
+torch op it replaces. Greedy outputs stay coherent but are not bit-identical: reduction order differs, so greedy argmax
+can flip after a few tokens.
+
+**Where the time goes now.** On rank 0 over a 16-token profiled decode window, the kernel count dropped from 45,280 to
+10,764, and the Triton kernels total ≈26 ms of device time. About 85% of device time is `oneccl_invoke_barrier`: ranks
+waiting on each other inside the 3 TP all-reduces per layer and the PP hand-offs. The MXFP4 grouped GEMMs are ≈3%. The
+remaining cost is host-side launch overhead in eager mode, made worse by synchronization across 12 ranks. That makes
+graph capture / `torch.compile` ([#4](../../issues/4)) the next lever, rather than more kernel fusion.
+
+**Tried and rejected** (measured in the same job; the code was removed):
+- *Single all-reduce per MoE layer* (shared-expert and routed partial sums stacked into one call): no gain within noise
+  (B=1 92.1 ms, B=32 166 tok/s). Per-call collective latency is not the bottleneck.
+- *TP=2 × PP=6* (TP all-reduces inside one GPU's two tiles): worse (B=1 95.0 ms, B=32 103.6 tok/s). More pipeline stages
+  hurt batched decode more than the cheaper intra-GPU all-reduce helps. Reproduce with variant `triton_tp2`.
+
+### Reproducing
+
+```bash
+# Unattended (no interactive shell needed): pytest, then each variant on the same node.
+# The first variant pays the cold weight load; later ones hit the page cache.
+qsub -A <project> -v VARIANTS="torch triton",PROFILE=0,TESTS=1 scripts/pbs_bench.sh   # -> logs/bench/<jobid>/
+# With a torch-profiler window per variant (adds ERGO_PROFILE_SCOPES=1 ranges), then summarize one rank:
+qsub -A <project> -v VARIANTS=triton,PROFILE=1 scripts/pbs_bench.sh
+python scripts/profile_summary.py logs/bench/<jobid>/profile_triton/dp0_pp0_tp0_*.pt.trace.json.gz
+# Any entry point as a batch job:
+qsub -A <project> -v CMD="scripts/run_ergo.py --max-tokens 1024",TESTS=1 scripts/pbs_run.sh   # -> logs/run/<jobid>/
+```
+
+`bench.py` writes JSON with the git SHA, the `ERGO_*` env vars, startup time, decode/prefill rows and a 64-token greedy
+fingerprint. Debug-queue limits: one running and one queued job per user.
+
 ## Quickstart
 
 ```bash
@@ -75,8 +131,9 @@ scripts/download.sh
 #    Wrapping it in screen keeps it alive if the terminal drops. ~5 min wait on debug.
 screen -S ergo
 qsub -I -l select=1:ncpus=64 -l walltime=1:00:00,filesystems=home:flare -A <project> -q debug
-# 3. On the node: kernel check (1 tile, ~30 s; arg = EP rank 0-3), then the full model.
-scripts/node.sh logs/moe.log tests/test_moe.py 0
+# 3. On the node: unit tests (1 tile), then the full model.
+#    (Or skip the interactive job and use scripts/pbs_run.sh; see Performance.)
+scripts/node.sh logs/tests.log -m pytest -q tests      # ~1 min: Triton kernels + MoE on all 4 EP ranks
 scripts/node.sh logs/run.log scripts/run_ergo.py --max-tokens 1024 --batch 32
 ```
 
@@ -107,13 +164,15 @@ encodes to them; they must be inserted as IDs.
   0.26.1.dev, PyTorch 2.13 XPU).
 - In non-interactive zsh, `module` isn't defined until `/etc/zsh.zshrc.local` is sourced; `scripts/env.sh` does this.
 - vLLM logs `Loading weights took 531058 s`. The timer is wrong; trust `Model loading took … 418 s`.
-- Startup takes about 10 minutes, so a 1-hour debug job leaves about 45 minutes of use.
+- Startup takes about 10 minutes cold, so a 1-hour debug job leaves about 45 minutes of use. Later runs in the same job
+  start in about 2.5 minutes, because the weights are already in the page cache.
+- The first call after startup JIT-compiles the Triton kernels (a few seconds); `bench.py` does a warmup first.
 
 ## Roadmap
 
 | Area | Issues |
 |---|---|
-| Throughput | [#1 Triton fused kernels](../../issues/1) · [#4 graph capture / torch.compile](../../issues/4) · [#11 speculative decoding (Ergo-dspark)](../../issues/11) · [#12 benchmark & profiling harness](../../issues/12) |
+| Throughput | [#1 Triton fused kernels](../../issues/1) (first round done, see Performance) · [#4 graph capture / torch.compile](../../issues/4) · [#11 speculative decoding (Ergo-dspark)](../../issues/11) · [#12 benchmark & profiling harness](../../issues/12) |
 | Features | [#2 tokenizer, chat template, reasoning/tool parsers](../../issues/2) · [#3 FastAPI/uvicorn server](../../issues/3) |
 | Fidelity | [#5 MXFP8 activations](../../issues/5) · [#6 accuracy validation](../../issues/6) · [#7 long-context validation](../../issues/7) |
 | Ops | [#8 PBS jobs & multi-node](../../issues/8) · [#9 startup time](../../issues/9) · [#10 CPU tests & CI](../../issues/10) · [#13 upstream to vLLM](../../issues/13) |
