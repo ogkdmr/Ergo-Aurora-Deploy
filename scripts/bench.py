@@ -49,6 +49,9 @@ def main():
     ap.add_argument("--max-model-len", type=int, default=16384)
     ap.add_argument("--tp", type=int, default=4)
     ap.add_argument("--pp", type=int, default=3)
+    ap.add_argument("--graph-sizes", default="",
+                    help="e.g. 1,2,4,8,16,32: capture full XPU graphs for decode batches of "
+                         "these sizes (FULL_DECODE_ONLY; needs VLLM_XPU_ENABLE_XPU_GRAPH=1)")
     a = ap.parse_args()
 
     kw = {}
@@ -56,14 +59,20 @@ def main():
         kw["profiler_config"] = {"profiler": "torch", "torch_profiler_dir": a.profile,
                                  "torch_profiler_with_stack": False,
                                  "torch_profiler_use_gzip": True}
+    if a.graph_sizes:
+        sizes = [int(x) for x in a.graph_sizes.split(",")]
+        kw["compilation_config"] = {"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY",
+                                    "cudagraph_capture_sizes": sizes}
     t0 = time.perf_counter()
     llm = LLM(model=MODEL, tensor_parallel_size=a.tp, pipeline_parallel_size=a.pp,
               distributed_executor_backend="mp", skip_tokenizer_init=True,
-              enforce_eager=True, dtype="bfloat16", max_model_len=a.max_model_len,
+              enforce_eager=not a.graph_sizes, dtype="bfloat16", max_model_len=a.max_model_len,
               max_num_batched_tokens=2048, max_num_seqs=32,
               gpu_memory_utilization=0.95, **kw)
     res = {"tag": a.tag, "git": git_sha(), "host": platform.node(), "tp": a.tp, "pp": a.pp,
-           "env": {k: v for k, v in os.environ.items() if k.startswith("ERGO_")},
+           "graph_sizes": a.graph_sizes,
+           "env": {k: v for k, v in os.environ.items()
+                   if k.startswith(("ERGO_", "VLLM_XPU_"))},
            "startup_s": round(time.perf_counter() - t0, 1)}
 
     greedy = lambda n: SamplingParams(temperature=0.0, max_tokens=n, ignore_eos=True,
