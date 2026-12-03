@@ -46,6 +46,9 @@ if __name__ == "__main__":
     ap.add_argument("--max-tokens", type=int, default=1024)
     ap.add_argument("--max-model-len", type=int, default=16384)
     ap.add_argument("--batch", type=int, default=0, help="extra throughput test batch size")
+    ap.add_argument("--chat", action="store_true",
+                    help="load the Ergo tokenizer and generate with LLM.chat (default: hand-built token ids)")
+    ap.add_argument("--no-thinking", action="store_true", help="with --chat: enable_thinking=False")
     a = ap.parse_args()
 
     t0 = time.time()
@@ -54,7 +57,7 @@ if __name__ == "__main__":
         tensor_parallel_size=a.tp,
         pipeline_parallel_size=a.pp,
         distributed_executor_backend="mp",
-        skip_tokenizer_init=True,
+        skip_tokenizer_init=not a.chat,
         enforce_eager=True,
         dtype="bfloat16",
         max_model_len=a.max_model_len,
@@ -64,16 +67,37 @@ if __name__ == "__main__":
     )
     print(f"### LOAD_TIME {time.time() - t0:.1f}s", flush=True)
 
-    sampling = SamplingParams(temperature=1.0, top_p=0.99, max_tokens=a.max_tokens,
-                              stop_token_ids=[EOT, 1], detokenize=False, seed=0)
     prompts = [TokensPrompt(prompt_token_ids=chat_ids(p)) for p in PROMPTS]
     t0 = time.time()
-    outs = llm.generate(prompts, sampling)
-    dt = time.time() - t0
+    if a.chat:
+        from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+        from vllm_ergo_xpu.parser import ErgoParser
+
+        # Keep the CONTROL pieces in the text so the parser can split reasoning / content.
+        sampling = SamplingParams(temperature=1.0, top_p=0.99, max_tokens=a.max_tokens,
+                                  skip_special_tokens=False, seed=0)
+        convs = [[{"role": "user", "content": p}] for p in PROMPTS]
+        outs = llm.chat(convs, sampling, chat_template_kwargs={"enable_thinking": not a.no_thinking})
+        dt = time.time() - t0
+        tok = llm.get_tokenizer()
+        for p, conv, o in zip(PROMPTS, convs, outs):
+            ok = o.prompt_token_ids == chat_ids(p) + ([END_THINK] if a.no_thinking else [])
+            parser = ErgoParser(tok)
+            parser.adjust_initial_state_from_prompt(o.prompt_token_ids)
+            reasoning, content, _ = parser.parse(o.outputs[0].text, ChatCompletionRequest(model="ergo", messages=conv),
+                                                 model_output_token_ids=o.outputs[0].token_ids)
+            print(f"\n===== PROMPT: {p}\n### CHAT_IDS_MATCH {ok}\n----- reasoning:\n{reasoning}\n"
+                  f"----- content:\n{content}\n[finish={o.outputs[0].finish_reason} "
+                  f"tokens={len(o.outputs[0].token_ids)}]", flush=True)
+    else:
+        sampling = SamplingParams(temperature=1.0, top_p=0.99, max_tokens=a.max_tokens,
+                                  stop_token_ids=[EOT, 1], detokenize=False, seed=0)
+        outs = llm.generate(prompts, sampling)
+        dt = time.time() - t0
+        for p, o in zip(PROMPTS, outs):
+            print(f"\n===== PROMPT: {p}\n{render(list(o.outputs[0].token_ids))}\n"
+                  f"[finish={o.outputs[0].finish_reason} tokens={len(o.outputs[0].token_ids)}]", flush=True)
     ntok = sum(len(o.outputs[0].token_ids) for o in outs)
-    for p, o in zip(PROMPTS, outs):
-        print(f"\n===== PROMPT: {p}\n{render(list(o.outputs[0].token_ids))}\n"
-              f"[finish={o.outputs[0].finish_reason} tokens={len(o.outputs[0].token_ids)}]", flush=True)
     print(f"### BATCH4 {ntok} tokens in {dt:.1f}s = {ntok / dt:.1f} tok/s aggregate", flush=True)
 
     # single-stream decode speed
