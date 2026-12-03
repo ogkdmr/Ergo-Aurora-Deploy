@@ -1,6 +1,16 @@
 """Plain-torch versions of Ergo's fused CUDA/Triton ops (fp32 math)."""
 
+import contextlib
+import os
+
 import torch
+
+_SCOPES = os.environ.get("ERGO_PROFILE_SCOPES", "0") == "1"
+
+
+def scope(name: str):
+    """Named profiler range (only when ERGO_PROFILE_SCOPES=1, to avoid overhead)."""
+    return torch.profiler.record_function(f"ergo::{name}") if _SCOPES else contextlib.nullcontext()
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor | None, eps: float) -> torch.Tensor:
@@ -28,10 +38,15 @@ class InterleavedRope:
         f = torch.outer(t, inv)
         self.cos, self.sin = f.cos().float(), f.sin().float()
 
+    def tables(self, device) -> tuple[torch.Tensor, torch.Tensor]:
+        """cos/sin [max_pos, head_dim/2] fp32 on `device`."""
+        if self.cos is None or self.cos.device != device:
+            self._build(device)
+        return self.cos, self.sin
+
     def __call__(self, positions: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         """x: [T, heads, head_dim] fp32."""
-        if self.cos is None or self.cos.device != x.device:
-            self._build(x.device)
+        self.tables(x.device)
         cos = self.cos[positions].unsqueeze(1)
         sin = self.sin[positions].unsqueeze(1)
         x1, x2 = x[..., 0::2], x[..., 1::2]
@@ -67,3 +82,4 @@ def residual_norm(branch, residual, post_w, branch_coef, residual_coef, next_w, 
     if next_w is None:  # last layer of a non-final PP stage
         return residual, None
     return residual, rms_norm(residual, next_w, eps).to(out_dtype)
+

@@ -20,7 +20,7 @@ from vllm.distributed import (
 )
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 
-from .ops import relu2, rms_norm
+from .ops import relu2, rms_norm, scope
 
 
 class ErgoXpuFusedMoe:
@@ -86,6 +86,13 @@ class ErgoXpuFusedMoe:
             rows_per_expert=rows_per_expert, N=hidden_size, K=inter,
             num_experts=m.num_experts)
         del act
+        with scope("moe_expert_norm_gather"):
+            return self._norm_gather(gemm2_out, rows_per_expert, topk_weights,
+                                     unperm_to_perm, hidden_states)
+
+    def _norm_gather(self, gemm2_out, rows_per_expert, topk_weights, unperm_to_perm,
+                     hidden_states):
+        m, dev, n_in = self.impl, gemm2_out.device, gemm2_out.shape[0]
         # Permuted rows are grouped by local expert in order: recover each
         # row's local expert id without a host sync.
         ends = torch.cumsum(rows_per_expert, 0)
@@ -190,10 +197,14 @@ class ErgoMoE(nn.Module):
         return w.float().contiguous(), ids.to(torch.int32).contiguous()
 
     def forward(self, x: torch.Tensor):
-        up, _ = self.shared_up_proj(x)
-        shared, _ = self.shared_down_proj(relu2(up))
-        topk_w, topk_ids = self.route(x)
-        routed = self._get_kernel()(x.contiguous(), topk_w, topk_ids)
+        with scope("moe_shared_expert_allreduce"):
+            up, _ = self.shared_up_proj(x)
+            shared, _ = self.shared_down_proj(relu2(up))
+        with scope("moe_route"):
+            topk_w, topk_ids = self.route(x)
+        with scope("moe_experts"):
+            routed = self._get_kernel()(x.contiguous(), topk_w, topk_ids)
         if self.tp_size > 1:
-            routed = tensor_model_parallel_all_reduce(routed)
+            with scope("moe_allreduce"):
+                routed = tensor_model_parallel_all_reduce(routed)
         return routed, shared

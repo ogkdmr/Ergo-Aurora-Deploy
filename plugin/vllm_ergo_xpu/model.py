@@ -29,7 +29,7 @@ from vllm.model_executor.models.utils import PPMissingLayer, make_layers
 from vllm.sequence import IntermediateTensors
 
 from .moe import ErgoMoE
-from .ops import InterleavedRope, relu2, residual_coefficients, residual_norm, rms_norm
+from .ops import InterleavedRope, relu2, residual_coefficients, residual_norm, rms_norm, scope
 
 
 def _p(*shape, dtype=torch.float32):
@@ -64,17 +64,27 @@ class ErgoAttention(nn.Module):
             prefix=f"{prefix}.attn")
 
     def forward(self, positions, x):
-        qkv, _ = self.wqkv(x)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        T = x.shape[0]
+        with scope("attn_wqkv"):
+            qkv, _ = self.wqkv(x)
+        with scope("attn_qknorm_rope"):
+            q, k = self._qk_norm_rope(positions, qkv)
+            v = qkv[:, self.q_size + self.kv_size:].contiguous()
+        with scope("attn_core"):
+            o = self.attn(q, k, v)
+        with scope("attn_wo_allreduce"):
+            out, _ = self.wo(o)
+        return out
+
+    def _qk_norm_rope(self, positions, qkv):
+        """Per-head RMSNorm of q and k, then RoPE on local layers. Returns
+        contiguous q [T, nh*D], k [T, nkv*D] in the model dtype."""
+        T = qkv.shape[0]
+        q, k = qkv[:, :self.q_size], qkv[:, self.q_size:self.q_size + self.kv_size]
         q = rms_norm(q.reshape(T, self.nh, self.head_dim), self.q_norm_weight, self.eps)
         k = rms_norm(k.reshape(T, self.nkv, self.head_dim), self.k_norm_weight, self.eps)
         if self.rope is not None:
             q, k = self.rope(positions, q), self.rope(positions, k)
-        q = q.to(x.dtype).reshape(T, self.q_size)
-        k = k.to(x.dtype).reshape(T, self.kv_size)
-        out, _ = self.wo(self.attn(q, k, v.contiguous()))
-        return out
+        return q.to(qkv.dtype).reshape(T, self.q_size), k.to(qkv.dtype).reshape(T, self.kv_size)
 
 
 class ErgoMLP(nn.Module):
@@ -119,19 +129,22 @@ class ErgoDecoderLayer(nn.Module):
 
     def forward(self, positions, residual, attn_input, next_norm_weight):
         (ab, ar), (fb, fr) = self.coefs()
-        residual, ffn_input = residual_norm(
-            self.attention(positions, attn_input), residual,
-            self.post_attention_norm_weight, ab, ar, self.ffn_norm_weight,
-            self.eps, self.dtype)
+        attn_out = self.attention(positions, attn_input)
+        with scope("residual_norm"):
+            residual, ffn_input = residual_norm(
+                attn_out, residual,
+                self.post_attention_norm_weight, ab, ar, self.ffn_norm_weight,
+                self.eps, self.dtype)
         shared = shared_scale = None
         if self.is_moe:
             out, shared = self.feed_forward(ffn_input)
             shared_scale = self.feed_forward.shared_expert_output_norm_scale
         else:
             out = self.feed_forward(ffn_input)
-        return residual_norm(out, residual, self.post_ffn_norm_weight, fb, fr,
-                             next_norm_weight, self.eps, self.dtype,
-                             shared=shared, shared_scale=shared_scale)
+        with scope("residual_norm"):
+            return residual_norm(out, residual, self.post_ffn_norm_weight, fb, fr,
+                                 next_norm_weight, self.eps, self.dtype,
+                                 shared=shared, shared_scale=shared_scale)
 
 
 class ErgoModel(nn.Module):
