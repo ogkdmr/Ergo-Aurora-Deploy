@@ -1,0 +1,111 @@
+# Engineering journal: Ergo on Aurora
+
+Read this before working on the repo, and append to it after. Entries are newest last. Each entry records what was
+done, what was learned, what comes next, and failed attempts as well as successes. Job IDs refer to PBS jobs on
+Aurora; their logs are under `logs/` in the checkout that submitted them (gitignored).
+
+## Resume here (status as of 2026-12-03)
+
+**Goal.** Serve Amazon Ergo (1.1T MoE, MXFP4) on Aurora as the backend of many parallel coding agents (Codex, Claude
+Code, Hermes, Pi). Endpoints are launched by **Aegis** (`ogkdmr/Aegis`, `~/phd/Aegis`) through **ExaForge**
+(`ogkdmr/ExaForge`, `~/postdoc/ExaForge`; plan and journal in its `plans/swarm.md`). This repo provides the vLLM
+plugin, kernels and serving recipe.
+
+**Works today (on `main`):**
+- One node, TP=4 × PP=3, offline generation.
+- Fused Triton kernels, on by default: 1.79× batch-1 decode.
+- Opt-in XPU decode graphs: a further 1.26–1.55× at batch 1.
+- Bench/profiling harness and PBS job scripts.
+
+**In flight:**
+
+| Work | Where | State |
+|---|---|---|
+| #2 chat features (tokenizer, renderer, `ergo` parsers) | branch `chat-features`, worktree `~/ergo-chat` | CPU-verified (66 tests). Node test job 9158521 pending. |
+| #3 `vllm serve` for harnesses | same branch: `scripts/serve_ergo.sh`, `scripts/probe_api.py`, `scripts/pbs_serve_probe.sh` | Job 9158521 tests all three routes plus OpenClaude and Claude Code. |
+| Aegis stack and Ergo launch (ExaForge #14, #16–#18) | Aegis branch `ergo-support`, worktree `~/wt/aegis-ergo` | Subagent implementing; draft PR to follow. |
+| Ergo as swarm backend (ExaForge #19) | ExaForge branch `ergo-backend`, `~/wt/exaforge-ergo` | Subagent implementing. |
+| Swarm Phase 1 core, adapters, KV admission (ExaForge #13, #20–#22) | ExaForge branch `swarm-phase1`, `~/wt/exaforge-swarm` | Subagent implementing. |
+
+**Next (in order):**
+1. Merge #2/#3 after node validation.
+2. Make the plugin pip-installable (#14).
+3. Agent-workload benchmark (#15) and FP8 KV (#17).
+4. Long-context and allocator check (#7).
+5. Two-node endpoints (#16).
+6. Accuracy validation (#6).
+7. The remaining items, as listed in the README roadmap.
+
+**Ground rules.**
+- Test on a debug node before pushing.
+- Atomic commits, authored `ogkdmr <ogokdemir@uchicago.edu>`, with no co-author trailers.
+- Features go on branches; merge to `main` only after node validation.
+- Never use bare `git stash`: worktrees share the stash.
+- The debug queue allows one running and one queued job per user.
+- Compute nodes refuse SSH from login nodes. Use batch jobs (`scripts/pbs_*.sh`) or `qsub -I` inside `screen`.
+
+## 2026-12-02: first deployment
+- **Downloaded** the MXFP4 checkpoint: 626 GB in 65 shards, about 2 min from a login node with `hf download --max-workers 16`. Sizes verified against the HF API.
+- **No usable vLLM had Ergo.** The `vllm_env` conda env is empty, and the ALCF `frameworks/2026.1.0` module (vLLM 0.26.1.dev, Aug 2026) predates Ergo (released 2026-12-01). Upstream vLLM PR #71117 is NVIDIA-only: CUDA ops, and a per-expert norm that is hooked only into DeepGEMM/Marlin/Triton/TRT-LLM experts.
+- **Wrote an out-of-tree plugin** (`plugin/vllm_ergo_xpu`):
+  - torch versions of the fused ops;
+  - MoE on `vllm_xpu_kernels.XpuFusedMoe`. It replays the remap → GEMM1 → ReLU² → GEMM2 steps and applies the per-expert RMSNorm before `moe_gather`. The checkpoint layout `[E, out, in/2]` is what the kernel expects;
+  - manual expert parallelism inside the TP group, with partial sums all-reduced;
+  - pipeline parallelism, passing only the FP32 residual between stages;
+  - a rank-local loader. vLLM's default loader would read all 626 GB on every rank.
+- **Why TP=4 × PP=3:** 64 query heads and 8 KV heads rule out TP=12, and data-parallel attention would replicate about 50 GB of non-expert weights on every tile.
+- **Results:** MoE kernel test vs. a torch MXFP4 reference, relative error 4e-3. Full model: 47.6 GiB weights/tile, 636 s startup, 6.2 tok/s single stream, 135 tok/s at batch 32. Outputs coherent.
+- **Gotchas:**
+  - zsh needs `/etc/zsh.zshrc.local` sourced before `module` works.
+  - Compute nodes refuse SSH, so I used `screen` + `qsub -I`.
+  - vLLM's "Loading weights took 531058 s" is a timer bug.
+
+## 2026-12-03: Triton kernels, benchmark harness (#12, #1)
+- `scripts/bench.py` and `scripts/pbs_bench.sh`: unattended A/B of variants on one node, where later variants hit the warm page cache. `scripts/profile_summary.py` summarizes the profiles.
+- **Profile of the torch path:** about 45k kernels per 16-token window, with time spread over elementwise chains.
+- **Fused four kernels:** residual-norm boundary, QK-norm + RoPE, per-expert norm + gather, router. Measured in job 9157644:
+  - batch-1 inter-token latency 161.5 → 90.4 ms;
+  - batch 32: 120 → 163 tok/s;
+  - 8K TTFT 3.83 → 2.49 s.
+- **Rejected** (measured, then the code was removed):
+  - a single all-reduce per MoE layer: no gain;
+  - TP=2 × PP=6: slower.
+- **After fusion,** about 85% of device time sits in `oneccl_invoke_barrier`. Ranks wait on each other's eager host-side launches, which pointed to graph capture next.
+- HEAD verified with defaults (job 9157850): 29/29 tests pass, 11.7 tok/s single stream, 181.5 tok/s at batch 32.
+
+## 2026-12-03: XPU decode graphs (#4)
+- This vLLM gates XPU graphs behind `VLLM_XPU_ENABLE_XPU_GRAPH=1`. `FULL_DECODE_ONLY` needs no torch.compile (compilation mode 0), and flash-attention on XPU reports `UNIFORM_BATCH` support.
+- **Capture works:** the Triton kernels, MXFP4 GEMMs and oneCCL all-reduces all capture and replay. Graph memory is 0.29 GiB per tile.
+- **Results** (same-job comparisons, jobs 9158151 and 9158333):
+  - B=1: 82.5 → 65.4 ms and 99.9 → 64.6 ms;
+  - B=8: about even;
+  - B=32: 4–6% slower.
+- **Surprise:** capturing only sizes 1–8 made B=32 much slower (118 vs. 163 tok/s), so capture every size up to `max_num_seqs`. The cause is not understood.
+- **Learned:** greedy output is not bit-reproducible even eager vs. eager across runs. Divergence started at tokens 9, 9 and 28, likely from all-reduce ordering, so token-identity can't be used as a correctness test. A logprob comparison belongs in #6.
+- **Batch-1 eager latency varies 82–100 ms between nodes.** Always compare variants within one job.
+
+## 2026-12-03: chat features (#2) and the agent-serving pivot
+- **The user's goal became explicit:** Ergo endpoints as `BASE_URL`s for many parallel agents, deployed via Aegis/ExaForge. Consequences:
+  - #3 becomes `vllm serve` instead of a FastAPI wrapper. This vLLM already serves `/v1/chat/completions`, `/v1/responses` and `/v1/messages` (Anthropic).
+  - The workload is KV-capacity-bound, not decode-bound.
+  - New issues #14–#17 here, and ExaForge #16–#22 (Aegis work is tracked in ExaForge).
+- **KV math** (from config.json):
+  - 4 KiB per token per layer;
+  - only the 16 global layers grow with context: 64 KiB/token;
+  - the 48 sliding-window layers are capped at 512 tokens, about 96 MiB per sequence;
+  - so about 8 GiB per agent at 128K context;
+  - 1 node ≈ 136 GiB of KV ≈ 16 agents at 128K; 2 nodes (TP=4 × PP=6) ≈ 800 GiB.
+  - vLLM's reported "KV cache size" counts all 64 layers per token, so it understates long-context capacity. Verify in #7.
+- **Chat port** (subagent, branch `chat-features`):
+  - SentencePiece `ErgoTokenizer`, a native renderer, and `ergo` reasoning and tool parsers on vLLM's parser engine;
+  - `MODELS_CONFIG_MAP` switches `tokenizer_mode` to `ergo`;
+  - 66 CPU tests, including 30 renderings checked against the real `chat_template.jinja`.
+  - **Not ported:** xgrammar structural tags. So `tool_choice` required or named, and structured outputs, don't work with this tokenizer in vLLM 0.26; `auto` works.
+- **Correction from the user:** Aegis's MPI-broadcast weight staging is its core design point, so keep it. 626 GB must be verified to fit node-local `/tmp` (ExaForge #18); don't bypass it.
+- **Submitted job 9158521** (`scripts/pbs_serve_probe.sh` on `chat-features`). It covers:
+  - node facts (`/tmp`, memory) and pytest on GPU;
+  - `vllm serve` with the `ergo` parsers;
+  - `probe_api.py` on all three routes;
+  - ExaForge `vllm_probe.py smoke`;
+  - headless OpenClaude and Claude Code;
+  - ExaForge's shared-prefix load test at concurrency 1–64.

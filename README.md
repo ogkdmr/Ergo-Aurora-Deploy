@@ -214,6 +214,11 @@ encodes to them; they must be inserted as IDs.
 | Fidelity | [#5 MXFP8 activations](../../issues/5) · [#6 accuracy validation](../../issues/6) · [#7 long-context validation](../../issues/7) |
 | Ops | [#8 PBS jobs & multi-node](../../issues/8) · [#9 startup time](../../issues/9) · [#10 CPU tests & CI](../../issues/10) · [#13 upstream to vLLM](../../issues/13) |
 
+## Engineering journal
+
+[`docs/JOURNAL.md`](docs/JOURNAL.md) has the current status, how to resume, and a dated log of what was tried, measured
+and learned (including failed attempts). Read it before contributing.
+
 ## Credits and license
 
 The model code is adapted from vLLM (Apache-2.0), PR #71117. This repository is Apache-2.0. Model weights are under the
