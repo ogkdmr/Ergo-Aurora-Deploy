@@ -2,15 +2,19 @@
 
 
 def _register_chat() -> None:
-    """Tokenizer and chat renderer, under the name `ergo`."""
+    """Tokenizer, chat renderer and output parsers, all under the name `ergo`."""
     from vllm.model_executor.models.config import MODELS_CONFIG_MAP, VerifyAndUpdateConfig
+    from vllm.reasoning import ReasoningParserManager
     from vllm.renderers.registry import RENDERER_REGISTRY
     from vllm.tokenizers.registry import TokenizerRegistry
+    from vllm.tool_parsers import ToolParserManager
 
     if "ergo" not in TokenizerRegistry.tokenizers:
         TokenizerRegistry.register("ergo", "vllm_ergo_xpu.tokenizer", "ErgoTokenizer")
     if "ergo" not in RENDERER_REGISTRY.renderers:
         RENDERER_REGISTRY.register("ergo", "vllm_ergo_xpu.renderer", "ErgoRenderer")
+    ReasoningParserManager.register_lazy_module("ergo", "vllm_ergo_xpu.parser", "ErgoParserReasoningAdapter")
+    ToolParserManager.register_lazy_module("ergo", "vllm_ergo_xpu.parser", "ErgoParserToolAdapter")
 
     class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
         @staticmethod

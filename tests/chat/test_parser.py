@@ -1,0 +1,151 @@
+"""Reasoning and tool-call parsing (ported from vLLM PR #71117 tests/parser/engine/test_ergo.py;
+the xgrammar structural-tag tests are not ported, see README)."""
+import json
+
+import pytest
+from conftest import ids_of
+
+from vllm_ergo_xpu.parser import ErgoParser
+
+TOOLS = [{"type": "function", "function": {
+    "name": "f", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}}}]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _register():
+    import vllm_ergo_xpu
+
+    vllm_ergo_xpu.register()
+
+
+def _request(**kwargs):
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+
+    return ChatCompletionRequest.model_validate(
+        {"model": "ergo", "messages": [{"role": "user", "content": "hi"}], **kwargs})
+
+
+def _stream(parser, tokenizer, ids, request, prompt_token_ids=None):
+    """Feed one token per delta, as the server does; collect the deltas."""
+    reasoning, content = "", ""
+    calls: dict[int, dict[str, str]] = {}
+    for i, token_id in enumerate(ids):
+        delta = parser.parse_delta(tokenizer.decode([token_id]), [token_id], request, prompt_token_ids,
+                                   finished=i == len(ids) - 1)
+        if delta is None:
+            continue
+        reasoning += delta.reasoning or ""
+        content += delta.content or ""
+        for call in delta.tool_calls or []:
+            entry = calls.setdefault(call.index, {"name": "", "arguments": ""})
+            entry["name"] += call.function.name or ""
+            entry["arguments"] += call.function.arguments or ""
+    return reasoning, content, list(calls.values())
+
+
+def _parse(parser, tokenizer, ids, request):
+    reasoning, content, tool_calls = parser.parse(tokenizer.decode(ids), request, enable_auto_tools=True,
+                                                  model_output_token_ids=ids)
+    return reasoning, content, [{"name": c.name, "arguments": c.arguments} for c in tool_calls or []]
+
+
+def _registered_parser(tokenizer, request):
+    """What `--reasoning-parser ergo --tool-call-parser ergo --enable-auto-tool-choice` builds."""
+    from vllm.parser.parser_manager import ParserManager
+
+    cls = ParserManager.get_parser(tool_parser_name="ergo", reasoning_parser_name="ergo", enable_auto_tools=True)
+    parser = cls(tokenizer, request.tools)
+    parser.adjust_request(request)
+    assert request.skip_special_tokens is False  # CONTROL pieces must reach the parser
+    return parser
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_reasoning_content_and_tool_call(tiny, streaming):
+    ids = ids_of(tiny, "the quick", 2, "now", 3, '{"name":"f","arguments":{"x":1}}', 4)
+    request = _request(tools=TOOLS)
+    parser = ErgoParser(tiny, request.tools)
+    reasoning, content, calls = (_stream(parser, tiny, ids, request) if streaming
+                                 else _parse(parser, tiny, ids, request))
+    assert reasoning == "the quick"
+    assert content == "now"
+    # Arguments are re-serialized with JSON's default separators.
+    assert calls == [{"name": "f", "arguments": json.dumps({"x": 1})}]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(("prompt_tail", "expected"), [((1,), ("brown", "")), ((1, 2), ("", "brown"))])
+def test_prompt_tail_picks_reasoning_or_content(tiny, streaming, prompt_tail, expected):
+    """Output after an open `<ctrl1>` is reasoning; after a closed `<ctrl2>` (thinking off or a
+    continued final message), it is content."""
+    prompt = ids_of(tiny, "User", 0, "hi", 100, "\nAssistant", 0, *prompt_tail)
+    ids = ids_of(tiny, "brown")
+    request = _request()
+    parser = ErgoParser(tiny, None)
+    if streaming:
+        reasoning, content, _ = _stream(parser, tiny, ids, request, prompt)
+    else:
+        parser.adjust_initial_state_from_prompt(prompt)
+        reasoning, content, _ = _parse(parser, tiny, ids, request)
+    assert (reasoning or "", content or "") == expected
+
+
+def test_reasoning_end_detection_matches_extraction(tiny):
+    parser = ErgoParser(tiny, None)
+    assert not parser.is_reasoning_end(ids_of(tiny, 0, 1, "brown"))
+    assert parser.is_reasoning_end(ids_of(tiny, 0, 1, "brown", 2))
+
+
+# ---- the registered `ergo` parsers, through vLLM's ParserManager, on the real tokenizer ----
+
+CALLS = [{"name": "get_weather", "arguments": {"city": "Paris"}},
+         {"name": "get_weather", "arguments": {"city": "Zürich", "days": [1, 2]}}]
+WEATHER = [{"type": "function", "function": {"name": "get_weather", "parameters": {
+    "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "array"}}}}}]
+
+
+def _output(tokenizer):
+    parts = ["I should call the tool twice.\n", 2, "Checking both.\n"]
+    for call in CALLS:
+        parts += [3, json.dumps(call, ensure_ascii=False, separators=(",", ":")), 4]
+    return ids_of(tokenizer, *parts, 100)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_registered_parsers_split_reasoning_content_and_calls(ergo, streaming):
+    request = _request(tools=WEATHER)
+    parser = _registered_parser(ergo, request)
+    ids = _output(ergo)
+    if streaming:
+        prompt = ids_of(ergo, "\nAssistant", 0, 1)
+        reasoning, content, calls = _stream(parser, ergo, ids, request, prompt)
+    else:
+        reasoning, content, calls = _parse(parser, ergo, ids, request)
+    assert reasoning == "I should call the tool twice.\n"
+    assert content == "Checking both.\n"
+    assert [{"name": c["name"], "arguments": json.loads(c["arguments"])} for c in calls] == CALLS
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_registered_parsers_thinking_off(ergo, streaming):
+    """With `enable_thinking=False` the prompt ends in `<ctrl2>`: everything is content."""
+    request = _request()
+    parser = _registered_parser(ergo, request)
+    ids = ids_of(ergo, "126", 100)
+    prompt = ids_of(ergo, "\nAssistant", 0, 1, 2)
+    if streaming:
+        reasoning, content, calls = _stream(parser, ergo, ids, request, prompt)
+    else:
+        parser.reasoning_parser.adjust_initial_state_from_prompt(prompt)
+        reasoning, content, calls = _parse(parser, ergo, ids, request)
+    assert (reasoning or "", content, calls) == ("", "126", [])
+
+
+def test_text_lookalikes_are_not_control_tokens(ergo):
+    """A model writing the text "<ctrl3>" (not the CONTROL id) is plain content."""
+    request = _request(tools=WEATHER)
+    parser = _registered_parser(ergo, request)
+    ids = ids_of(ergo, "r", 2, 'see <ctrl3>{"name":"get_weather","arguments":{}}<ctrl4>', 100)
+    reasoning, content, calls = _stream(parser, ergo, ids, request, ids_of(ergo, "\nAssistant", 0, 1))
+    assert (reasoning, calls) == ("r", [])
+    assert content == 'see <ctrl3>{"name":"get_weather","arguments":{}}<ctrl4>'
