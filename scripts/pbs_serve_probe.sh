@@ -18,9 +18,9 @@
 #   eager_cap / fp8_cap (KV capacity: KV_CAP_LEVELS contexts held resident, KV_MAX_TOKENS each) |
 #   installed (serve with a pip-installed plugin from ERGO_VENV, default ~/.venvs/ergo-plugin).
 # Results: logs/serve/<jobid>/<variant>/ (summary.txt at the top level first).
-# Exit status: 1 if the tests, a variant's server, its API probe or the ExaForge smoke failed, or a
-# variant is unknown (all listed at the end of summary.txt); the bench, KV probe and agent steps only
-# record their exit codes. PORT (8000) is the server's port.
+# Exit status: 1 if the tests failed, a variant's server died or stopped answering during any step, a
+# probe step (API probe, ExaForge smoke or bench, KV probe) exited non-zero, or a variant is unknown (all
+# listed at the end of summary.txt); the agents' exit codes are only recorded. PORT (8000) is the port.
 REPO=${PBS_O_WORKDIR:-${0:A:h:h}}
 cd $REPO
 OUT=$REPO/logs/serve/${PBS_JOBID%%.*}
@@ -71,53 +71,74 @@ run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, EXTRA and STEPS
   python3 scripts/probe_api.py http://localhost:$PORT --out $V/probe_api.json > $V/probe_api.log 2>&1
   local rc=$?
   grep -E "^(PASS|FAIL)" $V/probe_api.log | cut -c1-150 >> $S
-  (( rc )) && fail "[$v] probe_api (exit $rc)"
+  after_step $v probe_api $rc || return 1
   step "[$v] ExaForge vllm_probe smoke"
   python3 $EXAFORGE/scripts/vllm_probe.py smoke http://localhost:$PORT ergo > $V/exaforge_smoke.log 2>&1
   rc=$?
   echo "exit $rc" >> $S
-  (( rc )) && fail "[$v] ExaForge smoke (exit $rc)"
+  after_step $v "ExaForge smoke" $rc || return 1
   fi
 
-  if [[ ${AGENTS:-1} == 1 && $v == $VARIANTS[1] ]]; then run_agents $V; fi   # first variant only
+  if [[ ${AGENTS:-1} == 1 && $v == $VARIANTS[1] ]]; then   # first variant only
+    run_agents $V; after_step $v agents 0 || return 1   # agents: exit codes recorded, not counted
+  fi
 
   if has_step bench; then
   step "[$v] ExaForge vllm_probe bench (shared-prefix, 3000-token prompts, levels ${BENCH_LEVELS:-1,8,32,64})"
   python3 $EXAFORGE/scripts/vllm_probe.py bench http://localhost:$PORT ergo --levels ${BENCH_LEVELS:-1,8,32,64} \
       --max-tokens 256 --prompt-tokens 3000 > $V/exaforge_bench.log 2>&1
+  rc=$?
   grep -o '{"concurrency".*' $V/exaforge_bench.log | cut -c1-140 >> $S
+  after_step $v "ExaForge bench" $rc || return 1
   fi
 
   if has_step kvlong; then   # minimal long-context repro: one ~22K-token request
     step "[$v] kv_probe single long request (22000 tokens)"
     timeout 900 python3 scripts/kv_probe.py http://localhost:$PORT --len 22000 --levels 1 \
         --out $V/kv_long.jsonl > $V/kv_long.log 2>&1
-    echo "exit $? $(cat $V/kv_long.jsonl 2>/dev/null | cut -c1-200)" >> $S
+    rc=$?
+    echo "exit $rc $(cat $V/kv_long.jsonl 2>/dev/null | cut -c1-200)" >> $S
+    after_step $v "kv_probe long request" $rc || return 1
   fi
   if has_step kvconc; then   # graph-hang repro: concurrent long prefill + decode
     step "[$v] kv_probe concurrent 22000-token requests x 2,4 (512 new tokens each)"
     timeout 900 python3 scripts/kv_probe.py http://localhost:$PORT --len 22000 --levels 2,4 \
         --max-tokens 512 --out $V/kv_conc.jsonl > $V/kv_conc.log 2>&1
-    echo "exit $? $(cat $V/kv_conc.jsonl 2>/dev/null | cut -c1-200)" >> $S
+    rc=$?
+    echo "exit $rc $(cat $V/kv_conc.jsonl 2>/dev/null | cut -c1-200)" >> $S
+    after_step $v "kv_probe concurrent" $rc || return 1
   fi
   if has_step kvcap; then   # capacity: all KV_LEVELS contexts resident at once
     step "[$v] kv_probe capacity (${KV_LEN:-60000} tokens x ${KV_CAP_LEVELS:-16}, ${KV_MAX_TOKENS:-2048} new tokens)"
     timeout 1500 python3 scripts/kv_probe.py http://localhost:$PORT --len ${KV_LEN:-60000} \
         --levels ${KV_CAP_LEVELS:-16} --max-tokens ${KV_MAX_TOKENS:-2048} \
         --out $V/kv_cap.jsonl > $V/kv_cap.log 2>&1
-    echo "exit $? $(cat $V/kv_cap.jsonl 2>/dev/null | cut -c1-260)" >> $S
+    rc=$?
+    echo "exit $rc $(cat $V/kv_cap.jsonl 2>/dev/null | cut -c1-260)" >> $S
+    after_step $v "kv_probe capacity" $rc || return 1
   fi
-  if has_step agents; then run_agents $V; fi
+  if has_step agents; then run_agents $V; after_step $v agents 0 || return 1; fi
   if has_step kv; then
   step "[$v] kv_probe (${KV_LEN:-60000}-token contexts x ${KV_LEVELS:-1,16})"
   python3 scripts/kv_probe.py http://localhost:$PORT --len ${KV_LEN:-60000} --levels ${KV_LEVELS:-1,16} \
       --out $V/kv_probe.jsonl > $V/kv_probe.log 2>&1
+  rc=$?
   cat $V/kv_probe.jsonl 2>/dev/null | cut -c1-200 >> $S
+  after_step $v kv_probe $rc || return 1
   fi
 
   curl -s localhost:$PORT/metrics > $V/metrics.txt
   grep -E "^vllm:(prefix_cache_(hits|queries)_total|num_preemptions_total)" $V/metrics.txt >> $S
   stop_server
+}
+
+after_step() {  # $1 = variant, $2 = step, $3 = its exit code. Counts a non-zero exit; if the server died
+                # or stops answering /health, the variant fails and stops here (return 1).
+  (( $3 )) && fail "[$1] $2 (exit $3)"
+  kill -0 $SPID 2>/dev/null && curl -sf -m 60 localhost:$PORT/health >/dev/null 2>&1 && return 0
+  fail "[$1] SERVER DIED during $2 (see $1/serve.log)"
+  stop_server
+  return 1
 }
 
 server_is_ours() {  # every process listening on $PORT is in the session that setsid made for our server

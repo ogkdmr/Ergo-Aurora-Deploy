@@ -15,9 +15,10 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(not Path("/etc/zsh.zshrc.local").exists(),
                                 reason="needs the Aurora module environment")
-# A healthy but useless "vLLM": 200 and {} for every request, on the port in argv[1].
+# A healthy but useless "vLLM": 200 and {} for every request, on the port in argv[1]. GET /die makes it
+# exit, as a server crash during a step would.
 STUB_SERVER = """\
-import sys
+import os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 class Handler(BaseHTTPRequestHandler):
     def ok(self):
@@ -25,6 +26,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("content-type", "application/json")
         self.end_headers()
         self.wfile.write(b"{}")
+        if self.path == "/die":
+            self.wfile.flush()
+            os._exit(1)
     do_GET = do_POST = ok
     def log_message(self, *args):
         pass
@@ -129,6 +133,41 @@ def test_job_fails_when_the_tests_fail(job):
     r = job.run(TESTS="1")  # the copy has no tests/: pytest exits 4
     assert r.returncode == 1, r.summary
     assert "FAIL pytest" in r.summary
+
+
+def killer(url_arg: int, only_if: str = "True") -> str:
+    """A stub probe that crashes the stub server (GET /die); its base URL is sys.argv[url_arg]."""
+    return (f"import sys, urllib.request\nif {only_if}:\n    try:\n"
+            f"        urllib.request.urlopen(sys.argv[{url_arg}] + '/die', timeout=5)\n"
+            "    except Exception:\n        pass\n")
+
+
+def test_job_fails_when_the_server_dies_during_the_kv_probe(job):
+    """Copilot: a crash during a later step left FAILED empty, so the job still exited 0."""
+    job.healthy_server()
+    job.script(job.repo / "scripts" / "probe_api.py", "print('PASS stub')\n")
+    job.script(job.repo / "scripts" / "kv_probe.py", killer(1))
+    r = job.run(VARIANTS="eager")  # steps: probe kv
+    assert r.returncode == 1, r.summary
+    assert "FAIL [eager] SERVER DIED during kv_probe" in r.summary
+
+
+def test_job_fails_when_the_server_dies_during_the_bench(job):
+    job.healthy_server()
+    job.script(job.repo / "scripts" / "probe_api.py", "print('PASS stub')\n")
+    job.script(job.tmp / "exaforge" / "scripts" / "vllm_probe.py", killer(2, only_if="sys.argv[1] == 'bench'"))
+    r = job.run(VARIANTS="graphs")  # steps: probe bench kv
+    assert r.returncode == 1, r.summary
+    assert "FAIL [graphs] SERVER DIED during ExaForge bench" in r.summary
+    assert "kv_probe" not in r.summary  # the variant stops at the dead server
+
+
+def test_job_fails_when_a_kv_probe_exits_non_zero(job):
+    job.healthy_server()
+    job.script(job.repo / "scripts" / "kv_probe.py", "import sys\nsys.exit(3)\n")
+    r = job.run(VARIANTS="eager_cap")  # steps: kvcap
+    assert r.returncode == 1, r.summary
+    assert "FAIL [eager_cap] kv_probe capacity (exit 3)" in r.summary
 
 
 def test_job_runs_its_tests_from_the_checkout_even_with_ergo_python_set(job):
