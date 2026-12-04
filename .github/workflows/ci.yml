@@ -1,0 +1,39 @@
+# CPU-only checks. GitHub runners have no Intel XPU and no Aurora stack (vLLM XPU, triton-xpu), so the
+# tests that need them skip here; those run on Aurora (`pytest tests` from the frameworks module).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install ruff==0.11.6  # the frameworks/2026.1.0 version
+      - run: ruff check .
+
+  cpu-tests:
+    runs-on: ubuntu-latest
+    env:
+      ERGO_TRITON: "0"  # no triton here: ops.py uses its torch reference path
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      # torch, transformers and pytest at their frameworks/2026.1.0 versions (CPU build of torch).
+      - run: pip install torch==2.13.0 --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install pytest==9.0.3 transformers==5.14.1
+      # Test the installed package, as a launcher uses it: no PYTHONPATH.
+      - run: pip install --no-deps .
+      - run: python -c "import vllm_ergo_xpu as p; assert 'site-packages' in p.__file__, p.__file__; print(p.__version__)"
+      - run: python -m pytest -q -rs tests
