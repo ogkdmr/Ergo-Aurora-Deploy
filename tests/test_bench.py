@@ -54,10 +54,15 @@ def test_bench_records_a_plugin_from_before_version_numbers(bench, monkeypatch):
 
 
 def test_bench_startup_time_excludes_the_provenance_lookups(bench, monkeypatch):
-    """Copilot: plugin_provenance() (git, metadata scans) ran before startup_s was taken."""
+    """Copilot: plugin_provenance() (git, metadata scans) ran before startup_s was taken. Inside the lookup,
+    bench's clock jumps 100 s, so no scheduling pause in the real startup can blur the two."""
+    jump = [0.0]
+    monkeypatch.setattr(bench, "time", SimpleNamespace(perf_counter=lambda: time.perf_counter() + jump[0],
+                                                       sleep=time.sleep))
+
     def slow_provenance():
-        time.sleep(0.5)
+        jump[0] += 100.0
         return {}
 
     monkeypatch.setattr(bench, "plugin_provenance", slow_provenance)
-    assert bench.run()["startup_s"] < 0.5  # the fake LLM starts at once
+    assert bench.run()["startup_s"] < 50  # the fake LLM starts at once
