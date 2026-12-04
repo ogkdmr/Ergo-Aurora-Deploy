@@ -247,3 +247,81 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
   - vLLM reports `GPU KV cache size: 8,898,607 tokens` and `Maximum concurrency for 131,072 tokens per request: 67.89x`.
   - The 16 × (60K prefill + 2048 decode) work took 956 s, about the same as 1 node (911 s).
 - **Conclusion for long-horizon agents:** 2-node endpoints are far better per node than 1-node ones, beyond the ≈3× estimate in #16. Decode speed per sequence at 2 nodes still needs a measurement, the agent benchmark (#15).
+
+## 2026-12-04: independent reference check against Hugging Face transformers' Ergo (#6; branch `hf-reference`)
+- **Why.** tests/test_moe.py checks the XPU kernel against a torch MXFP4 reference we wrote ourselves, so a misreading
+  of the checkpoint layout or the architecture shared by both would pass. transformers' own Ergo is an independent
+  reading.
+- **Reference.** transformers 5.26.0 (released 02:09 UTC today) contains Ergo (b5345886a, transformers PR #51575)
+  and the per-expert post-norm on the stock experts backends (fe0951406, PR #51615); `models/ergo/` has not changed
+  since. Venv `~/.venvs/ergo-ref`: `--system-site-packages` over the frameworks module, then
+  `pip install --no-deps transformers==5.26.0 huggingface-hub==2.4.0 tokenizers==0.23.3`. 5.26 needs hub >= 2.4 and
+  tokenizers >= 0.23.1 at import, where the module has 1.16.1 and 0.22.2, which stay as they are. torch 2.13.0a0 (XPU
+  build) and safetensors 0.8.0 come from the module.
+- **transformers can't load this checkpoint.** Its MXFP4 quantizer only handles GPT-OSS (`*_blocks`/`*_scales`), and
+  the model card sends transformers users to the BF16 release (Amazon-FMR/Ergo-bf16). So "HF's routine" is
+  `convert_moe_packed_tensors`, fed the checkpoint bytes as [E, out, in/32, 16] blocks; it returns HF's [E, in, out].
+- **Dequantization of the real experts** (`tests/reference/test_mxfp4_dequant.py`, 25 s): layers 1/31/63, experts
+  0/131/255, up and down. transformers' routine, test_moe.py `deq`, vllm_xpu_kernels' `dequant_wei` on the views
+  `ErgoXpuFusedMoe` passes, and the replay's copy agree **bit for bit** on 6.0e8 values; BF16 is exact. Of the 1275
+  tensors, only the 63 MoE layers' routed up/down (+ scales) are U8; the dense MLP, shared expert, attention, router
+  and head are BF16.
+- **Ground truth** (`test_mxfp4_vs_bf16_release.py`, opt-in with `ERGO_BF16_RELEASE=1`, 14 MB of HTTP range reads):
+  the MXFP4 release was made by SGLang PR #54467's `quantize_ergo_checkpoint.py`. Amazon's BF16 weights, re-quantized
+  by an independent implementation of its documented algorithm, reproduce the checkpoint's codes and scales
+  **byte for byte**: [E, out, in/2] along `in`, low nibble first, bias 127, without trusting either side.
+- **Tiny forward** (`test_hf_forward.py`, 12 s): the released config.json shrunk (8 layers, 3 and 7 global, window 8,
+  16 experts top-4), every parameter random, experts random MXFP4. HF's `save_pretrained` writes the published layout
+  (its reverse conversion mapping), and its `from_pretrained` reads it back. `tests/reference/ergo_mirror.py` replays
+  model.py/moe.py with ops.py's functions and the plugin's loader rules on the MXFP4 version. FP32: the same experts for
+  every token in every MoE layer, and every layer's residual and the logits within **8e-7** relative, for HF's eager,
+  grouped_mm and batched_mm experts. BF16, each layer fed HF's input: 3.2e-3 to 4.2e-3 (logits 1.7e-3); 2 of 168
+  token-layers flip a near-tie expert.
+  - **Mutation run:** of 26 plausible porting bugs, 25 fail the FP32 test (both window off-by-ones, NeoX RoPE, the
+    bias in the weights, a transposed square `wo`, ...). The 26th, an E8M0 bias of 128, is invisible to any forward:
+    a per-expert RMSNorm follows every expert, and it cancels a power-of-two factor (up to its 1e-12 eps).
+- **Real weights** (`test_real_layer.py`, 12 s, 5 GB): the checkpoint's layer 0 (dense MLP, local attention) through
+  transformers' modules and the replay, FP32: 2e-7 relative. MoE layers (~35 GB each in transformers' module) are
+  left to the node script.
+- **Audit** (`docs/reference_audit.md`, 28 items): **no bug found.** The numeric differences are at BF16 rounding or
+  below: q/k rounded twice in HF, HF's routing weights rounded to BF16, FP32 vs FP64 RoPE frequencies (3e-5 rad within
+  the window), and the plugin's BF16 shared-expert sum even in an FP32 model. The largest are the plugin's deliberate
+  BF16 logits (HF, upstream vLLM and NeMo use FP32) and the TP/EP all-reduces in BF16.
+- **NaN in job 9159870** (coordinator's request). Requests 4 and 5 of the quality set (`code_rust`, `code_shell`, back
+  to back) returned HTTP 400 for NaN logprobs, after their usual ~10 s; the rerun was clean. Checked:
+  - **The data:** all 126 E8M0 scale tensors (3.4e10 bytes) lie in 94..126 (2^-33..2^-1), with no 0xFF (NaN) and no
+    253/254 (which overflow for large codes). All 1275 tensors are finite.
+  - **The plugin's math:** every norm is FP32 with eps 1e-12; the router is FP32 with a clamped sum; the gated
+    residual's stable form never takes the square root of a negative; no attention row is all-masked; there is no
+    softcap. `test_nan_paths.py` (26 tests, plus an opt-in full scan) pins all of this down with crafted inputs,
+    against the plugin's own `route`, ops.py and transformers' modules. The norms only propagate a non-finite value
+    (inf becomes NaN at the next RMSNorm); they never create one.
+  - **CPU replay** (`replay_generation.py`, 34 min, 30 GB): both prompts as the rerun generated them (prompt ids
+    rebuilt with the chat template, sha256 equal to the probe's), through the plugin's math in BF16, one real layer
+    at a time. No non-finite value anywhere. The largest activation is 1.2e5 (layer 5's experts), the logits reach
+    68. Against the server's logprobs: top-1 95.3% / 98.4%, mean |Δ| 0.062 / 0.036 nats (max 2.47 / 0.72), above
+    the server's own run-to-run 0.0135.
+  - **So:** the NaN came from below the plugin's Python: an XPU kernel, oneCCL, or memory. Next run: set
+    `VLLM_COMPUTE_NANS_IN_LOGITS=1`, A/B `ERGO_TRITON=0` (the Triton path leaves GEMM2's output unzeroed), and stream
+    the two prompts to find the first NaN position. Plugin options for the coordinator: zero-fill the GEMM outputs
+    (moe.py:73, 84), or an env-gated finiteness sentinel per sublayer.
+- **Node script** (`scripts/hf_reference_logits.py`): transformers' layers built one at a time from the MXFP4
+  checkpoint, using transformers' own rename and transpose rules and its dequantization, about 35 GB on one tile. On
+  the tiny checkpoint it gives the same parameters, dtypes and logprobs as `from_pretrained`, to the last bit. It runs
+  in two steps because a tile can't hold it beside vLLM: (1) the reference, then (2) vLLM's `prompt_logprobs` for the
+  same ids, compared on top-1 agreement and |Δlogprob| of the next token and of the shared top-k. Prompts: 5 short
+  ones (19-61 tokens; the chat one with a short system prompt, as the template's default is long), plus 640 tokens of
+  LICENSE to cover the 512-token window.
+- **Learned:**
+  - transformers 5.26's `from_pretrained` enables Hub kernels by default and fails without the `kernels` package;
+    the reference passes `use_kernels=False`.
+  - HF derives head_dim as hidden / heads (128 here, as config.json).
+  - A cold Lustre file reads at 0.41 GB/s with one sequential reader (safetensors `get_tensor`) and 2.2 GB/s with 8
+    parallel `readinto`s (login node), so the script reads a layer's shard in parallel, one layer ahead.
+  - `node.sh` with `ERGO_PYTHON` insists on an installed plugin, so the reference step calls the venv's python
+    directly.
+- **Next:**
+  - Run step 1 on a free node (~10 min, read-bound: 626 GB at ~2 GB/s, then dequantization and forward), then step 2
+    against `serve_ergo.sh`.
+  - Repeat step 2 with `--hf-overrides '{"head_dtype": "float32"}'`, to separate the BF16 head from the rest.
+  - Put the numbers in the README table that #6 asks for.
