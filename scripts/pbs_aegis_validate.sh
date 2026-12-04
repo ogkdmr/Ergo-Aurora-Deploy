@@ -130,7 +130,11 @@ words = [json.loads(l)["word"] for l in open(sys.argv[1]) if l.strip()]
 for i in range(int(sys.argv[2])):
     print(json.dumps({"id": f"toy-{i + 1:03d}", "word": words[i % len(words)]}))
 ' $BUNDLE/items.jsonl $NITEMS > $OUT/swarm_items.jsonl
-  HARNESSES=(${(s:,:)${SWARM_HARNESSES:-openclaude}// /,})
+  typeset -aU HARNESSES=(${(s:,:)${SWARM_HARNESSES:-openclaude}// /,})   # -U: once each
+  if (( ! ${#HARNESSES} )); then
+    echo "FAIL: toy swarm not run: SWARM_HARNESSES=${(q)SWARM_HARNESSES} names no harness" | tee -a $S
+    fails=$((fails + 1))
+  fi
   ntasks=$(grep -c . $OUT/swarm_items.jsonl 2>/dev/null)
   if [[ $NITEMS != <1-> || $K != <1-> ]] || (( ${ntasks:-0} != NITEMS )); then
     # zero tasks would "pass" without starting an agent
@@ -139,6 +143,11 @@ for i in range(int(sys.argv[2])):
     fails=$((fails + 1)); HARNESSES=()
   fi
   for h in $HARNESSES; do
+    if [[ -e $OUT/swarm_$h ]]; then
+      # `exaforge swarm run` resumes an existing --out, whose old records would count here
+      echo "FAIL: toy swarm $h not run: $OUT/swarm_$h already exists" | tee -a $S
+      fails=$((fails + 1)); continue
+    fi
     step "toy swarm $h: $NITEMS tasks, $K at once, over $NEP endpoint(s)"
     bin=()
     [[ $h == hermes ]] && bin=(--harness-bin ${HERMES_BIN:-$HOME/.venvs/hermes-agent/bin/hermes})
