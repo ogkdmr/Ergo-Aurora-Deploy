@@ -198,6 +198,23 @@ def test_replay_mode_compares_every_stage_bit_for_bit(log):
     assert lines[-1].endswith("a third run matches the rerun (the forward pass used the odd one)")
 
 
+def test_checks_inside_a_replay_leave_the_forward_pass_alone(log):
+    """Copilot (PR #25): the torch path's gather replay re-enters _norm_gather and its moe.expert_norm check. A NaN only
+    in the replay was logged as the pass's first non-finite value and set skip, which hid the later forward sites."""
+    c = checker(replay=True)
+    c.begin_pass()
+    out = torch.ones(2, 2)
+
+    def rerun():
+        c.check(5, "moe.expert_norm", {"normed": torch.tensor([[NAN]])})   # non-finite only in the replay
+        return out.clone()
+
+    assert c.check(5, "moe.expert_norm_gather", {"routed": out}, replay=rerun)
+    assert not c.skip and not errors(log)
+    assert not c.check(6, "attn.core", {"o": torch.tensor([[NAN]])})   # the forward pass is still checked
+    assert "layer=6 site=attn.core" in errors(log)[0]
+
+
 def test_replay_buffers_are_cut_to_the_rows_checked():
     """A permuted buffer is checked on its written prefix; its rerun returns the whole buffer."""
     c = checker(replay=True)

@@ -215,6 +215,29 @@ def test_replay_mode_reruns_the_same_gemm_and_catches_a_one_off_fault(kernels, o
     assert "a third run matches the rerun (the forward pass used the odd one)" in text
 
 
+def test_a_nan_only_in_the_torch_paths_gather_replay_is_a_mismatch_not_a_forward_failure(kernels, on, caplog,
+                                                                                          monkeypatch):
+    """The replay of the torch path's gather reruns _norm_gather, check and all: its checks must not count as the
+    forward pass's. A NaN that only the replay's norm makes is a nondeterministic gather, not a NaN in the pass."""
+    on.replay_all = True
+    norms = []
+
+    def flaky_norm(x, w, eps):
+        norms.append(1)
+        y = moe.ops.rms_norm(x, w, eps)
+        if len(norms) == 2:   # the gather's replay, not the forward pass
+            y[0, 0] = NAN
+        return y
+
+    monkeypatch.setattr(moe, "rms_norm", flaky_norm)
+    fused_moe()(*moe_inputs())
+    text = errors(caplog)
+    assert "first non-finite" not in text and not on.skip
+    assert f"nondeterministic kernel output in forward pass 1 (5 tokens, positions 100..104): layer={LAYER} " \
+           "site=moe.expert_norm_gather pp=0 tp=3" in text
+    assert "a third run matches the first (the rerun was the odd one)" in text
+
+
 def test_nan_router_logits_are_reported_at_the_router(kernels, on, caplog):
     m = object.__new__(moe.ErgoMoE)
     nn.Module.__init__(m)

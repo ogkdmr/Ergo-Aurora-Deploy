@@ -193,6 +193,7 @@ class Checker:
         self.reported = set()     # (layer, site, kind) with a full report
         self.repeats = {}         # kind -> repeat lines logged
         self.skip = False         # this pass has reported its first non-finite site
+        self.replaying = False    # a replay is running: checks it reaches are the replay's, not the forward pass's
         self.positions = None
 
     def begin_pass(self, positions=None):
@@ -211,7 +212,7 @@ class Checker:
         be a pure, local kernel: never a collective (a rerun on one rank hangs the others) and never one that writes
         persistent state such as the KV cache (a rerun would overwrite the write under test). It may return a dict,
         a tensor or a tuple (see _replay). True if the outputs are finite and valid."""
-        if self.skip:
+        if self.skip or self.replaying:
             return True
         outputs = {k: v for k, v in outputs.items() if v is not None}
         valid = valid or {}
@@ -241,7 +242,7 @@ class Checker:
         """moe.remap: remap's bookkeeping (validate_remap), each local route's row against its token's hidden state,
         and the rows it wrote. Returns the number of rows written, also set as routes.total: 0 if the validation
         itself failed (then nothing about this layer's permuted rows is trusted, and they are not checked)."""
-        if self.skip:
+        if self.skip or self.replaying:
             return remapped.shape[0]
         try:
             stats = validate_remap(routes.topk_ids, routes.expert_map, routes.rows_per_expert, routes.unperm_to_perm)
@@ -272,7 +273,7 @@ class Checker:
     def check_routes(self, layer, logits, weights, ids, num_experts, replay=None) -> bool:
         """moe.route: finite weights; ids inside [0, num_experts) and distinct per token (top-k picks distinct
         experts; NaN logits can break that). `replay` returns (weights, ids) again."""
-        if self.skip:
+        if self.skip or self.replaying:
             return True
         s = ids.sort(-1).values
         valid = {"topk_ids in range": ((ids >= 0) & (ids < num_experts)).all(-1),
@@ -283,14 +284,18 @@ class Checker:
     def _replay(self, layer, site, replay, outputs):
         """replay()'s result as {name: tensor} matching `outputs`: a dict as is, a tensor for the single output, a
         tuple matched in order (extra items dropped); a buffer longer than its output is cut to the output's rows
-        (permuted buffers are checked on their written prefix)."""
+        (permuted buffers are checked on their written prefix). While it runs, checks are off: a replay may rerun code
+        with checks of its own (the torch path's gather reruns _norm_gather), and what they see is the replay's."""
         if replay is None:
             return None
+        self.replaying = True
         try:
             got = replay()
         except Exception as e:
             self.log.error("ERGO_NAN replay failed at %s: %s: %s", self._where(layer, site), type(e).__name__, e)
             return None
+        finally:
+            self.replaying = False
         if isinstance(got, torch.Tensor):
             got = {next(iter(outputs)): got}
         elif not isinstance(got, dict):
