@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import random
+import shutil
 import subprocess
 import sys
 import threading
@@ -750,3 +751,32 @@ def test_a_level_line_keeps_its_columns_without_metrics():
     assert len(a.split()) == len(b.split()) == 23 and len(a) == len(b)
     assert a.split()[:6] == ["64", "250", "3", "0", "301.5", "300.2"] and b.split()[4:6] == ["-", "-"]
     assert len(a) <= len(ab.HEADER) + 2
+
+
+@pytest.mark.skipif(not shutil.which("zsh"), reason="needs zsh")
+@pytest.mark.parametrize("bench_exit", [0, 1])
+def test_the_aegis_job_fails_after_its_shutdown_when_the_agent_bench_failed(tmp_path, bench_exit):
+    """scripts/pbs_aegis_validate.sh BENCH=1 outside PBS, with stubs for aegis, the probes and agent_bench.py: a failed
+    benchmark (an error, a level without turns, its timeout) fails the job, once the servers are shut down."""
+    repo, aegis, calls = tmp_path / "repo", tmp_path / "aegis", tmp_path / "aegis_calls.txt"
+
+    def script(path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        path.chmod(0o755)
+    script(repo / "scripts" / "env.sh", "")
+    script(repo / "scripts" / "probe_api.py", "print('PASS stub')\n")
+    script(repo / "scripts" / "agent_bench.py", f"import sys\nsys.exit({bench_exit})\n")
+    script(tmp_path / "exaforge" / "scripts" / "vllm_probe.py", "")
+    script(aegis / "bin" / "python", f'#!/bin/sh\nexec {sys.executable} "$@"\n')
+    script(aegis / "bin" / "aegis", f'#!/bin/sh\necho "$1" >> {calls}\n[ "$1" = launch ] || exit 0\n'
+                                    'while [ "$1" != --endpoints-file ]; do shift; done\necho 127.0.0.1:9 > "$2"\n')
+    script(tmp_path / "bin" / "pkill", "#!/bin/sh\n")   # the job's sweep kills every vLLM process of $USER
+    env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "USER": "no-such-user",
+           "PBS_O_WORKDIR": str(repo), "PBS_JOBID": "1.test", "AEGIS_ENV": str(aegis), "AEGIS_CONFIG": "stub.yaml",
+           "EXAFORGE": str(tmp_path / "exaforge"), "BENCH": "1"}
+    r = subprocess.run(["zsh", str(SCRIPTS / "pbs_aegis_validate.sh")], env=env, capture_output=True, text=True,
+                       timeout=60)
+    summary = (repo / "logs" / "aegis" / "1" / "summary.txt").read_text()
+    assert r.returncode == bench_exit, summary
+    assert calls.read_text().split() == ["launch", "shutdown"] and f"agent_bench exit {bench_exit}" in summary

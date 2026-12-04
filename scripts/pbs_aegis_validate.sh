@@ -14,6 +14,7 @@
 # BENCH=1 then runs the agent workload, scripts/agent_bench.py (issues #15, #16), on the first endpoint, as
 # pbs_serve_probe.sh's agent_bench variant does on one node: AGENT_LEVELS concurrent sessions (default
 # "8 16 32 64"), AGENT_BUDGET s per level (540), workload seed AGENT_SEED (1), other flags in AGENT_ARGS.
+# If it fails (its timeout included), the job exits 1 after the shutdown.
 # For multi-node instances submit with -l select=<nodes>, e.g. the 2-node Ergo layout:
 #   qsub -l select=2 -v AEGIS_CONFIG=$HOME/wt/aegis-ergo/configs/ergo_2node.yaml,KVCAP=1 ...
 #   qsub -l select=2 -v AEGIS_CONFIG=$HOME/wt/aegis-ergo/configs/ergo_2node.yaml,BENCH=1 ...
@@ -87,7 +88,8 @@ if [[ ${BENCH:-0} == 1 ]]; then   # the agent workload on the first endpoint (is
   timeout $(( ${#nlev} * (budget + 90) + 300 )) $PY $REPO/scripts/agent_bench.py http://$EP \
       --model $SERVED --levels $levels --budget $budget --seed ${AGENT_SEED:-1} ${=AGENT_ARGS} \
       --out $OUT/agent_bench.jsonl > $OUT/agent_bench.log 2>&1
-  echo "agent_bench exit $?" | tee -a $S
+  bench_rc=$?
+  echo "agent_bench exit $bench_rc" | tee -a $S
   sed -n '/^sessions  turns/,/^$/p; /^sessions  context/,/^$/p; /^agent_bench:/p' $OUT/agent_bench.log \
       | cut -c1-200 >> $S
 fi
@@ -95,4 +97,8 @@ fi
 step "shutdown"
 $AEGIS_ENV/bin/aegis shutdown --endpoints-file $OUT/endpoints.txt > $OUT/aegis_shutdown.log 2>&1
 pkill -KILL -u $USER -f 'vllm serve|vllm.entrypoints|VLLM::' 2>/dev/null
+if (( bench_rc )); then   # kept through the shutdown: a failed benchmark fails the job
+  step "JOB FAILED: agent_bench exit $bench_rc"
+  exit 1
+fi
 step "JOB DONE"
