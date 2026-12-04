@@ -55,9 +55,11 @@ def test_layer_layout(config):
     assert [i for i in layers if not config.is_moe_layer(i)] == [0]
 
 
-def test_config_json_above_is_the_checkpoints():
+def test_config_json_above_matches_the_checkpoint():
+    """Every field copied above has the checkpoint's value. A checkpoint may add fields of its own."""
     path = os.path.join(MODEL, "config.json")
     if not os.path.isfile(path):
         pytest.skip(f"needs {path}")
     with open(path) as f:
-        assert json.load(f) == CONFIG_JSON
+        checkpoint = json.load(f)
+    assert {key: checkpoint.get(key, "<missing>") for key in CONFIG_JSON} == CONFIG_JSON
