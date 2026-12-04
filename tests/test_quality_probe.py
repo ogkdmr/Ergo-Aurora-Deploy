@@ -80,7 +80,33 @@ def test_runs_are_paired_by_id_and_unfair_pairs_are_left_out():
               row("mism", [1], [-0.1], prompt_sha256="y"), row("only_b", [1], [-0.1])]
     results, s, excluded = qp.compare_runs(rows_a, rows_b, tie=0.5)
     assert [r["id"] for r in results] == ["ok"] and s["prompts"] == 1 and s["mean_dlp"] == pytest.approx(0.2)
-    assert excluded == {"missing": ["only_a", "only_b"], "errors": ["err"], "prompt_mismatch": ["mism"]}
+    assert excluded == {"missing": ["only_a", "only_b"], "errors": ["err"], "non_finite": [],
+                        "prompt_mismatch": ["mism"]}
+
+
+def test_non_finite_rows_are_never_compared():
+    # json.loads accepts NaN: identical NaN rows once gave mean |dlogprob| nan and a CONSISTENT verdict
+    nan, inf = float("nan"), float("inf")
+    rows_a = [row("nan", [1], [nan]), row("top_inf", [1], [-0.1], top=[[[1, -0.1], [2, -inf]]]),
+              row("ok", [1], [-0.1])]
+    rows_b = [row("nan", [1], [nan]), row("top_inf", [1], [-0.1]), row("ok", [1], [-0.1])]
+    results, s, excluded = qp.compare_runs(rows_a, rows_b, tie=0.5)
+    assert [r["id"] for r in results] == ["ok"]
+    assert excluded["non_finite"] == ["nan", "top_inf"]
+    assert qp.verdict(s, None, LIMITS)[0] == "CONSISTENT" and s["prompts"] == 1   # only the sound pair counts
+    rows_a, rows_b = [row("nan", [1], [nan])], [row("nan", [1], [nan])]
+    _, s, _ = qp.compare_runs(rows_a, rows_b, tie=0.5)
+    assert qp.verdict(s, None, LIMITS)[0] == "NO DATA"
+
+
+@pytest.mark.parametrize("bad", ["chosen", "top"])
+def test_parse_choice_refuses_non_finite_logprobs(bad):
+    entry = {"token": "token_id:7", "logprob": float("nan") if bad == "chosen" else -0.1,
+             "top_logprobs": [{"token": "token_id:7", "logprob": -0.1},
+                              {"token": "token_id:8", "logprob": float("nan") if bad == "top" else -2.0}]}
+    r = {"choices": [{"logprobs": {"content": [entry]}, "token_ids": [7], "message": {"content": "x"}}]}
+    with pytest.raises(qp.NonFiniteError, match="generated token 0"):
+        qp.parse_choice(r)
 
 
 def test_summary_pools_deltas_over_tokens():
@@ -119,7 +145,8 @@ class FakeVllm(http.server.BaseHTTPRequestHandler):
     """Greedy chat with logprobs, deterministic per prompt: position i holds token t = (seed + 7i) % 900 + 10,
     logprob -0.1 - 0.001 i + `server.shift`, and the runner-up t + 1 `server.gap` nats behind. From
     `server.flip_at` on, the run takes the runner-up instead, as a perturbed run would. `server.status` != 200
-    fails the request; `server.no_logprobs` leaves logprobs out."""
+    fails the request; `server.no_logprobs` leaves logprobs out, and `server.nan_at` puts a NaN logprob at
+    that position (json.dumps writes NaN)."""
 
     def reply(self, obj):
         body = json.dumps(obj).encode()
@@ -143,16 +170,17 @@ class FakeVllm(http.server.BaseHTTPRequestHandler):
         for i in range(srv.length):
             t = (seed + 7 * i) % 900 + 10
             chosen, other = (t + 1, t) if srv.flip_at is not None and i >= srv.flip_at else (t, t + 1)
-            lp = -0.1 - 0.001 * i + srv.shift
+            lp = float("nan") if i == srv.nan_at else -0.1 - 0.001 * i + srv.shift
             top = [{"token": f"token_id:{chosen}", "logprob": lp}, {"token": f"token_id:{other}", "logprob": lp - srv.gap},
                    {"token": f"token_id:{t + 500}", "logprob": lp - 5}]
             tokens.append(chosen)
             content.append({"token": f"token_id:{chosen}", "logprob": lp, "bytes": [],
                             "top_logprobs": top[:body["top_logprobs"]]})
-        self.reply({"id": "x", "prompt_token_ids": [seed, 1, 2, 3], "usage": {"prompt_tokens": 4},
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
-                                 "logprobs": None if srv.no_logprobs else {"content": content},
-                                 "finish_reason": "length", "token_ids": tokens}]})
+        reply = {"id": "x", "prompt_token_ids": [seed, 1, 2, 3], "usage": {"prompt_tokens": 4},
+                 "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                              "logprobs": None if srv.no_logprobs else {"content": content},
+                              "finish_reason": "length", "token_ids": tokens}]}
+        self.reply(reply)
 
     def log_message(self, *args):
         pass
@@ -163,6 +191,7 @@ def fake_vllm():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeVllm)
     server.length, server.shift, server.gap, server.flip_at = 12, 0.0, 0.3, None
     server.status, server.no_logprobs, server.requests = 200, False, []
+    server.nan_at = None
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server
     server.shutdown()
@@ -222,6 +251,14 @@ def test_run_stops_at_a_server_that_gives_no_logprobs(fake_vllm, prompt_set, tmp
     r, rows = run(fake_vllm, prompt_set, tmp_path / "a.jsonl")
     assert r.returncode == 1 and "stopping" in r.stdout, r.stdout + r.stderr
     assert len(rows) == 2 and "no logprobs" in rows[1]["error"] and len(fake_vllm.requests) == 1
+
+
+def test_run_records_nan_logprobs_as_errors_and_keeps_going(fake_vllm, prompt_set, tmp_path):
+    fake_vllm.nan_at = 3   # one bad prompt does not stop the run, but none of its numbers are kept
+    r, rows = run(fake_vllm, prompt_set, tmp_path / "q.jsonl")
+    assert r.returncode == 1 and len(rows) == 4
+    assert all("NonFiniteError" in x["error"] and "token 3" in x["error"] for x in rows[1:])
+    assert all("logprobs" not in x for x in rows[1:])
 
 
 def test_run_records_failed_requests_and_exits_1(fake_vllm, prompt_set, tmp_path):

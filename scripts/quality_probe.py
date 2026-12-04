@@ -39,7 +39,7 @@ until node runs calibrate them.
 Exit status. run: 1 if any request failed; it stops at the first response without logprobs. compare: 1
 if no prompt is comparable, or with --require-pass if the verdict is not CONSISTENT. Stdlib only.
 """
-import argparse, hashlib, json, os, statistics, sys, time, urllib.error, urllib.request
+import argparse, hashlib, json, math, os, statistics, sys, time, urllib.error, urllib.request
 from pathlib import Path
 
 PROMPTS = Path(__file__).resolve().parent / "data" / "quality_prompts.jsonl"
@@ -47,6 +47,16 @@ PROMPTS = Path(__file__).resolve().parent / "data" / "quality_prompts.jsonl"
 
 class ProtocolError(Exception):
     """The server answered, but without the logprobs or token ids this probe needs."""
+
+
+class NonFiniteError(Exception):
+    """A logprob is NaN or infinite: the server's numbers are broken for this prompt (Python's json accepts NaN)."""
+
+
+def finite_row(row):
+    """True if every chosen and top-k logprob of a run row is a finite number."""
+    return all(math.isfinite(x) for x in row["logprobs"]) and all(
+        math.isfinite(lp) for entry in row["top"] for _, lp in entry)
 
 
 def load_jsonl(path):
@@ -81,7 +91,12 @@ def parse_choice(r):
     calls = [f"{(c.get('function') or {}).get('name')}({(c.get('function') or {}).get('arguments')})"
              for c in msg.get("tool_calls") or []]
     text = " ".join([msg.get("content") or ""] + calls).strip()
-    return ids, [e["logprob"] for e in content], top, text, ch.get("finish_reason")
+    logprobs = [e["logprob"] for e in content]
+    if not finite_row({"logprobs": logprobs, "top": top}):
+        bad = next(i for i, e in enumerate(zip(logprobs, top))
+                   if not math.isfinite(e[0]) or not all(math.isfinite(lp) for _, lp in e[1]))
+        raise NonFiniteError(f"non-finite logprob at generated token {bad}")
+    return ids, logprobs, top, text, ch.get("finish_reason")
 
 
 def chat(base, model, prompt, a):
@@ -188,13 +203,16 @@ def compare_pair(a, b, tie):
 def compare_runs(rows_a, rows_b, tie):
     """Per-prompt results, the summary, and what was left out, for two runs' rows (meta lines dropped)."""
     by_b = {r["id"]: r for r in rows_b if "id" in r}
-    results, dlps, excluded = [], [], {"missing": [], "errors": [], "prompt_mismatch": []}
+    results, dlps = [], []
+    excluded = {"missing": [], "errors": [], "non_finite": [], "prompt_mismatch": []}
     for ra in (r for r in rows_a if "id" in r):
         rb = by_b.get(ra["id"])
         if rb is None:
             excluded["missing"].append(ra["id"])
         elif "error" in ra or "error" in rb:
             excluded["errors"].append(ra["id"])
+        elif not (finite_row(ra) and finite_row(rb)):   # e.g. NaN written by an older run
+            excluded["non_finite"].append(ra["id"])
         elif ra.get("prompt_sha256") and rb.get("prompt_sha256") and ra["prompt_sha256"] != rb["prompt_sha256"]:
             excluded["prompt_mismatch"].append(ra["id"])
         else:
@@ -257,7 +275,7 @@ def describe(s, excluded):
     ex = {k: len(v) for k, v in excluded.items()}
     where = s["max_dlp_where"]
     return [f"compared {s['prompts']} prompts; excluded {sum(ex.values())} (missing {ex['missing']}, errors "
-            f"{ex['errors']}, prompt mismatch {ex['prompt_mismatch']})",
+            f"{ex['errors']}, non-finite {ex['non_finite']}, prompt mismatch {ex['prompt_mismatch']})",
             f"exact match {s['exact']}/{s['prompts']}; first divergence median {fmt(s['first_divergence_median'], 'g')}, "
             f"min {fmt(s['first_divergence_min'], 'd')}; agreement before divergence {fmt(s['agreement_mean'], '.3f')} "
             "(mean share of the longer output)",
