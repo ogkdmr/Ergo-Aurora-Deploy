@@ -10,6 +10,8 @@
 #   qsub -A <project> -v VARIANTS="eager graphs graphs_fp8kv",TESTS=1,AGENTS=1 scripts/pbs_serve_probe.sh
 #   qsub -A <project> -v VARIANTS=quality,AGENTS=0 scripts/pbs_serve_probe.sh   # needles, numerics: BF16 vs FP8 KV
 #   qsub -A <project> -v VARIANTS=agent_bench,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh   # agent workload
+#   qsub -A <project> -v VARIANTS=nanhunt,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh   # where NaNs enter (#20)
+#   qsub -A <project> -v VARIANTS=hfref,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh   # vLLM vs transformers' Ergo
 # Per variant: `vllm serve` (scripts/serve_ergo.sh) -> per-protocol probe (scripts/probe_api.py)
 # -> ExaForge tool-call smoke -> [headless agents, first variant only, AGENTS=1] -> ExaForge
 # shared-prefix load test (BENCH_LEVELS) -> long-context KV probe (scripts/kv_probe.py,
@@ -25,7 +27,20 @@
 #   grid NEEDLE_LENGTHS x NEEDLE_DEPTHS; ERGO_MAX_MODEL_LEN defaults to 131072) | quality_torch (the quality
 #   run on the torch path, ERGO_TRITON=0) | quality (= quality_bf16 quality_fp8: 35-45 min; pass AGENTS=0) |
 #   needle_long (the needle grid alone at ERGO_MAX_MODEL_LEN, default Ergo's full 1048576; e.g.
-#   NEEDLE_LENGTHS=256k,512k,1000k NEEDLE_DEPTHS=0.5 NEEDLE_TIMEOUT=2700).
+#   NEEDLE_LENGTHS=256k,512k,1000k NEEDLE_DEPTHS=0.5 NEEDLE_TIMEOUT=2700) |
+#   nanhunt_triton / nanhunt_torch (#20: ERGO_NAN_CHECK=1 servers, Triton kernels on / ERGO_TRITON=0, at 131072 tokens;
+#   right after startup, scripts/nan_probe.py sends the quality prompt set in NANHUNT_PASSES (default
+#   c16x2,c1x1,c24x2,c8x2: 16 at once twice, one at a time, ...) with logprobs and NANHUNT_MAX_TOKENS (96), counts the
+#   HTTP 400 NaN responses per prompt and pass, and summarizes the server's ERGO_NAN reports (nanhunt.txt).
+#   ERGO_NAN_REPLAY=NANHUNT_REPLAY (1: rerun each kernel and compare bit for bit). No request starts after
+#   NANHUNT_DEADLINE (780 s) or after this server's share of NANHUNT_BUDGET (3300 s for the whole job, counted from
+#   the job's start) | nanhunt (= nanhunt_triton nanhunt_torch: ~50 min; pass TESTS=0 AGENTS=0).
+#   hfref_bf16 / hfref_fp32head (#6: before any server starts, transformers' Ergo runs the real checkpoint on tile 0
+#   alone, scripts/hf_reference_logits.py with HFREF_PYTHON (default the ergo-ref venv), ~10-15 min, at most
+#   HFREF_TIMEOUT 1500 s. Then each server's prompt logprobs for the same token ids are compared with it: top-1
+#   agreement and |dlogprob| per prompt. hfref_fp32head serves FP32 logits, --hf-overrides '{"head_dtype":"float32"}';
+#   HFREF_REFERENCE=<an earlier job's hfref/hf_ref.json> skips the reference step) |
+#   hfref (= hfref_bf16 hfref_fp32head: ~35 min; pass TESTS=0 AGENTS=0).
 #   A quality variant compares its run with the baseline run QUALITY_BASE (default: this job's
 #   quality_bf16), which runs twice for the run-to-run noise floor unless QUALITY_NOISE=0. |
 #   agent_bench / agent_bench_fp8 (#15, #16: BF16 / FP8 KV; scripts/agent_bench.py runs AGENT_LEVELS concurrent
@@ -35,10 +50,11 @@
 #   timings. With TESTS=0,AGENTS=0: ~8 min to start, then 4 x 9 min, so ~47 min in all).
 # Results: logs/serve/<jobid>/<variant>/ (summary.txt at the top level first).
 # Exit status: 1 if the tests failed, a variant's server died or stopped answering during any step, a
-# probe step (API probe, ExaForge smoke or bench, KV probe, needle, quality or agent probe) exited non-zero, a
-# quality comparison had nothing to compare, or a variant is unknown (all listed at the end of summary.txt);
-# the agents' exit codes are only recorded, and so are failed needles and DRIFT verdicts (findings, not
-# broken steps). PORT (8000) is the port.
+# probe step (API probe, ExaForge smoke or bench, KV probe, needle, quality, agent or NaN probe, hfref
+# comparison) exited non-zero, the transformers reference failed, a quality comparison had nothing to
+# compare, or a variant is unknown (all listed at the end of summary.txt); the agents' exit codes are only
+# recorded, and so are failed needles, DRIFT verdicts and NaN responses (findings, not broken steps). PORT
+# (8000) is the port.
 REPO=${PBS_O_WORKDIR:-${0:A:h:h}}
 cd $REPO
 OUT=$REPO/logs/serve/${PBS_JOBID%%.*}
@@ -83,6 +99,8 @@ run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, VENV (the server's own e
                       stop_server; return 1; }
   echo "[$v] healthy after $((SECONDS - t0)) s" | tee -a $S
   grep -h -E "GPU KV cache size|Maximum concurrency|CUDAGraph memory" $V/serve.log | sed 's/^.*\] //' | sort -u | head -4 >> $S
+
+  if has_step nanhunt; then nanhunt_steps $v $V || return 1; fi   # first: right after startup
 
   if has_step probe; then
   step "[$v] probe_api (chat / responses / messages)"
@@ -136,6 +154,7 @@ run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, VENV (the server's own e
     after_step $v "kv_probe capacity" $rc || return 1
   fi
   if has_step agents; then run_agents $V; after_step $v agents 0 || return 1; fi
+  if has_step toolcall; then toolcall_steps $v $V || return 1; fi
   if has_step kv; then
   step "[$v] kv_probe (${KV_LEN:-60000}-token contexts x ${KV_LEVELS:-1,16})"
   python3 scripts/kv_probe.py http://localhost:$PORT --len ${KV_LEN:-60000} --levels ${KV_LEVELS:-1,16} \
@@ -175,6 +194,16 @@ run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, VENV (the server's own e
     sed -n '/^sessions  turns/,/^$/p; /^sessions  context/,/^$/p; /^agent_bench:/p' $V/agent_bench.log \
         | cut -c1-200 >> $S
     after_step $v "agent_bench" $rc || return 1
+  fi
+
+  if has_step hfref; then   # this server's prompt logprobs for the reference's token ids vs transformers' (#6)
+    step "[$v] hfref: prompt logprobs vs the transformers reference ${HFREF:t}"
+    timeout ${HFREF_COMPARE_TIMEOUT:-600} python3 scripts/hf_reference_logits.py --reference $HFREF \
+        --endpoint http://localhost:$PORT --out $V/hf_vs_vllm.json > $V/hf_vs_vllm.log 2>&1
+    rc=$?
+    grep -v '^wrote' $V/hf_vs_vllm.log | tail -n 12 | sed "s/^/[$v] /" | cut -c1-200 >> $S
+    tail -n 1 $V/hf_vs_vllm.log | cut -c1-200 >> $S
+    after_step $v "hfref comparison" $rc || return 1
   fi
 
   curl -sf -m 10 localhost:$PORT/metrics > $V/metrics.txt || fail "[$v] /metrics (curl exit $?)"
@@ -228,10 +257,79 @@ quality_compare() {  # $1 = variant, $2 = report file, then quality_probe.py com
   return 0
 }
 
+nanhunt_steps() {  # $1 = variant, $2 = its dir. The NaN probe right after startup (nan.jsonl, nan.log), then the
+                   # server's ERGO_NAN reports matched with its NaN responses (nanhunt.txt; the raw lines in
+                   # ergo_nan.log). 1 if the server died.
+  local v=$1 V=$2 passes=${NANHUNT_PASSES:-c16x2,c1x1,c24x2,c8x2} deadline=$(nanhunt_deadline $1)
+  step "[$v] nan probe (passes $passes, ${NANHUNT_MAX_TOKENS:-96} tokens, no new request after $deadline s)"
+  timeout $(( deadline + 180 )) python3 scripts/nan_probe.py run http://localhost:$PORT --label $v --passes $passes \
+      --max-tokens ${NANHUNT_MAX_TOKENS:-96} --deadline-s $deadline --out $V/nan.jsonl > $V/nan.log 2>&1
+  local rc=$?
+  grep -E "^(pass |nan failures|nan probe)" $V/nan.log | cut -c1-240 >> $S
+  grep -h "ERGO_NAN" $V/serve.log > $V/ergo_nan.log
+  python3 scripts/nan_probe.py reports $V/serve.log --requests $V/nan.jsonl > $V/nanhunt.txt 2>&1
+  local reports_rc=$?
+  head -n 20 $V/nanhunt.txt | cut -c1-400 >> $S
+  (( reports_rc )) && fail "[$v] nan_probe.py reports (exit $reports_rc, see $v/nanhunt.txt)"
+  after_step $v "nan probe" $rc
+}
+
+nanhunt_deadline() {  # $1 = variant: its probe's seconds, NANHUNT_DEADLINE (780) or less, so that the job ends within
+                      # NANHUNT_BUDGET (3300 s from its start): every nanhunt server still to go needs a start (~540 s)
+                      # and an equal share, and each one a drain and a stop (~210 s)
+  local i=${VARIANTS[(ie)$1]} after
+  after=${#${(M)VARIANTS[i+1,-1]:#nanhunt*}}
+  local share=$(( (${NANHUNT_BUDGET:-3300} - SECONDS - 210 * (after + 1) - 540 * after) / (after + 1) ))
+  (( share > ${NANHUNT_DEADLINE:-780} )) && share=${NANHUNT_DEADLINE:-780}
+  (( share < 60 )) && share=60
+  echo $share
+}
+
+hfref_reference() {  # once, before any server starts: transformers' Ergo on tile 0 with nothing else on the node
+                     # (#6), writing $HFREF; read-bound, ~10-15 min. On failure the hfref servers are skipped.
+  mkdir -p $OUT/hfref
+  step "hfref: transformers reference on tile 0, before any server (timeout ${HFREF_TIMEOUT:-1500} s)"
+  timeout ${HFREF_TIMEOUT:-1500} env ZE_AFFINITY_MASK=0 ${HFREF_PYTHON:-$HOME/.venvs/ergo-ref/bin/python} \
+      scripts/hf_reference_logits.py --top-k ${HFREF_TOP_K:-5} --out $HFREF > $OUT/hfref/hf_ref.log 2>&1
+  local rc=$?
+  grep -E "^(embeddings|layer 63|total|wrote)" $OUT/hfref/hf_ref.log | cut -c1-200 >> $S
+  if (( rc )) || [[ ! -s $HFREF ]]; then
+    fail "hfref reference (exit $rc, see hfref/hf_ref.log)"
+    rm -f $HFREF
+  fi
+}
+
 server_is_ours() {  # every process listening on $PORT is in the session that setsid made for our server
   local pids=($(ss -Hltnp "sport = :$PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)) p
   (( ${#pids} )) || return 1   # nothing, or only other users' processes (ss shows their pids to root only)
   for p in $pids; do [[ $(ps -o sid= -p $p | tr -d ' ') == $SPID ]] || return 1; done
+}
+
+# Variant toolcall (#20): scripts/toolcall_probe.py samples the agent request set (scripts/data/
+# toolcall_requests.jsonl: OpenClaude, Codex and Claude Code, turn 1 and the turn after a tool result) at the
+# harnesses' sampling, up to TOOLCALL_N (500) times each, TOOLCALL_PARALLEL (64) at a time, for at most
+# TOOLCALL_BUDGET (720) s, keeping the raw output ids; TOOLCALL_ARGS adds probe options (e.g. --ctrl-logprobs).
+# Then it classifies them and replays them through the parser (toolcall_classes.txt, toolcall_report.json; about
+# 0.05 s per output, at most TOOLCALL_CLASSIFY_TIMEOUT s; rerun `classify` offline if it ran out). A failed probe
+# or classification fails the job; the classes are findings.
+toolcall_steps() {  # $1 = variant, $2 = its dir; 1 if the server died
+  local v=$1 V=$2 budget=${TOOLCALL_BUDGET:-720}
+  step "[$v] toolcall_probe run (n ${TOOLCALL_N:-500} per request, ${TOOLCALL_PARALLEL:-64} at a time, ${budget} s)"
+  timeout $(( budget + 900 )) python3 scripts/toolcall_probe.py run http://localhost:$PORT --n ${TOOLCALL_N:-500} \
+      --parallel ${TOOLCALL_PARALLEL:-64} --time-budget $budget ${=TOOLCALL_ARGS} --out $V/toolcall_raw.jsonl \
+      > $V/toolcall_run.log 2>&1
+  local rc=$?
+  grep -E "^(WARNING|done)|: [0-9]+ outputs" $V/toolcall_run.log | cut -c1-200 >> $S
+  grep -c "^ERROR" $V/toolcall_run.log | sed 's/^/request errors: /' >> $S
+  after_step $v "toolcall probe" $rc || return 1
+  grep -q '"type": "output"' $V/toolcall_raw.jsonl 2>/dev/null || { echo "[$v] no raw outputs to classify" >> $S; return 0; }
+  step "[$v] toolcall_probe classify"
+  PYTHONPATH=$REPO/plugin${PYTHONPATH:+:$PYTHONPATH} timeout ${TOOLCALL_CLASSIFY_TIMEOUT:-900} python3 \
+      scripts/toolcall_probe.py classify $V/toolcall_raw.jsonl --json $V/toolcall_report.json > $V/toolcall_classes.txt 2>&1
+  rc=$?
+  sed -n '/^classified/,/^## examples/p' $V/toolcall_classes.txt | grep -v '^## examples' | cut -c1-240 >> $S
+  (( rc )) && fail "[$v] toolcall classify (exit $rc, see $v/toolcall_classes.txt)"
+  return 0
 }
 
 stop_server() {  # bounded: SIGTERM the server's process group, SIGKILL after 60 s
@@ -277,6 +375,19 @@ VARIANTS=(${VARIANTS/#%quality/quality_bf16 quality_fp8}); VARIANTS=(${=VARIANTS
 # agent_bench servers report per request its cached prompt tokens (the prefix reuse of each turn) and its queue
 # and prefill times; neither changes how the server schedules or computes
 AGENT_SERVE=(--enable-prompt-tokens-details --enable-per-request-metrics)
+VARIANTS=(${VARIANTS/#%nanhunt/nanhunt_triton nanhunt_torch}); VARIANTS=(${=VARIANTS})   # the `nanhunt` pair
+VARIANTS=(${VARIANTS/#%hfref/hfref_bf16 hfref_fp32head}); VARIANTS=(${=VARIANTS})   # the `hfref` pair
+VARIANTS=(${VARIANTS/#%headbench/bench_bf16head bench_fp32head}); VARIANTS=(${=VARIANTS})   # the `headbench` pair
+HFREF=${HFREF_REFERENCE:-$OUT/hfref/hf_ref.json}   # the transformers reference: this job's, or an earlier job's
+if (( ${VARIANTS[(I)hfref*]} )); then   # before any server: the reference needs a tile to itself
+  if [[ -z $HFREF_REFERENCE ]]; then
+    hfref_reference
+  elif [[ -s $HFREF ]]; then
+    echo "hfref: the transformers reference is $HFREF (HFREF_REFERENCE)" | tee -a $S
+  else
+    fail "hfref: HFREF_REFERENCE=$HFREF is missing or empty"
+  fi
+fi
 for v in $VARIANTS; do
   unset ERGO_PYTHON   # only the `installed` variant sets it
   VENV=()             # env settings for this variant's server only (env(1) assignments)
@@ -290,6 +401,7 @@ for v in $VARIANTS; do
     eager_conc)   ERGO_GRAPHS=0; EXTRA=(); STEPS="kvconc";;          # control for graphs_cc
     eager_cap)    ERGO_GRAPHS=0; EXTRA=(); STEPS="kvcap";;
     fp8_cap)      ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8); STEPS="kvcap";;
+    toolcall)     ERGO_GRAPHS=0; EXTRA=(); STEPS="toolcall";;     # raw tool-call outputs and their parse (#20)
     installed)    ERGO_GRAPHS=0; EXTRA=(); STEPS="probe"   # pip-installed plugin, no PYTHONPATH
                   export ERGO_PYTHON=${ERGO_VENV:-$HOME/.venvs/ergo-plugin}/bin/python;;
     graphs_fp8kv) ERGO_GRAPHS=1; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;
@@ -300,8 +412,22 @@ for v in $VARIANTS; do
                   VENV=(ERGO_MAX_MODEL_LEN=${ERGO_MAX_MODEL_LEN:-1048576});;   # e.g. NEEDLE_LENGTHS=256k,512k,1000k
     agent_bench)  ERGO_GRAPHS=0; EXTRA=($AGENT_SERVE); STEPS="agentbench"; VENV=($QLEN);;   # 1-node baseline (#15)
     agent_bench_fp8) ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8 $AGENT_SERVE); STEPS="agentbench"; VENV=($QLEN);;
+    nanhunt_triton|nanhunt_torch)   # where NaNs enter (#20): every stage checked (plugin/vllm_ergo_xpu/nan_check.py)
+                  ERGO_GRAPHS=0; EXTRA=(); STEPS="nanhunt"
+                  VENV=($QLEN ERGO_NAN_CHECK=1 ERGO_NAN_REPLAY=${NANHUNT_REPLAY:-1} ERGO_NAN_DUMP=$OUT/$v/nan_dump)
+                  [[ $v == nanhunt_torch ]] && VENV+=(ERGO_TRITON=0) || VENV+=(ERGO_TRITON=1);;   # never the shell's
+    hfref_bf16)   ERGO_GRAPHS=0; EXTRA=(); STEPS="hfref";;   # #6: vs transformers' Ergo, the plugin's BF16 logits
+    hfref_fp32head) ERGO_GRAPHS=0; EXTRA=(--hf-overrides '{"head_dtype":"float32"}'); STEPS="hfref";;   # FP32 logits
+    # What FP32 logits cost in decode and prefill: the same serving bench with BF16 and with FP32 logits
+    # (VARIANTS=headbench runs both; BENCH_LEVELS as for `graphs`).
+    bench_bf16head) ERGO_GRAPHS=0; EXTRA=(); STEPS="bench";;
+    bench_fp32head) ERGO_GRAPHS=0; EXTRA=(--hf-overrides '{"head_dtype":"float32"}'); STEPS="bench";;
     *) fail "unknown variant $v"; continue;;
   esac
+  if [[ $STEPS == hfref && ! -s $HFREF ]]; then
+    echo "[$v] skipped: no transformers reference" | tee -a $S
+    continue
+  fi
   export ERGO_GRAPHS
   run_variant $v
 done

@@ -774,7 +774,8 @@ def test_the_aegis_job_fails_after_its_shutdown_when_the_agent_bench_failed(tmp_
     script(tmp_path / "bin" / "pkill", "#!/bin/sh\n")   # the job's sweep kills every vLLM process of $USER
     env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "USER": "no-such-user",
            "PBS_O_WORKDIR": str(repo), "PBS_JOBID": "1.test", "AEGIS_ENV": str(aegis), "AEGIS_CONFIG": "stub.yaml",
-           "EXAFORGE": str(tmp_path / "exaforge"), "BENCH": "1"}
+           "EXAFORGE": str(tmp_path / "exaforge"), "BENCH": "1",
+           "EXPECT": "1"}   # the stub config has no instance count for the script's endpoint check (#19)
     r = subprocess.run(["zsh", str(SCRIPTS / "pbs_aegis_validate.sh")], env=env, capture_output=True, text=True,
                        timeout=60)
     summary = (repo / "logs" / "aegis" / "1" / "summary.txt").read_text()

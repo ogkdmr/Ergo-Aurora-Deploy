@@ -52,6 +52,7 @@ Ergo architecture, from `config.json` and the upstream PR:
 | `plugin/vllm_ergo_xpu/triton_ops.py` | Fused Triton kernels (used by default): residual-norm boundary, QK-norm + RoPE, per-expert norm + top-k gather, router. |
 | `plugin/vllm_ergo_xpu/moe.py` | MoE on the XPU MXFP4 grouped-GEMM kernel (`vllm_xpu_kernels.XpuFusedMoe`), with the per-expert norm inserted before `moe_gather`. Also does manual EP and the routing. |
 | `plugin/vllm_ergo_xpu/model.py` | Model and decoder layers, with pipeline-parallel support. Only the FP32 residual crosses stages. Includes a rank-local weight loader. |
+| `plugin/vllm_ergo_xpu/nan_check.py` | `ERGO_NAN_CHECK=1`: a finiteness check at every stage of every layer, which reports where a forward pass first goes non-finite (off by default, and then free). See [NaN hunt](#nan-hunt-20). |
 | `plugin/vllm_ergo_xpu/tokenizer.py`, `renderer.py`, `parser.py` | Chat support, all registered as `ergo`: SentencePiece `ErgoTokenizer`; chat renderer (messages → token IDs, matching `chat_template.jinja`); reasoning and tool-call parsers on vLLM's parser engine. |
 | `plugin/vllm_ergo_xpu-0.2.0.dist-info/` | Hand-written entry-point metadata, so that `plugin/` on `PYTHONPATH` works without `pip install` (see [Install the plugin](#install-the-plugin)). |
 | `pyproject.toml` | The `vllm-ergo-xpu` package: entry point, version from `__version__`, no dependencies. Also the ruff config. |
@@ -278,6 +279,16 @@ scripts/serve_ergo.sh            # on a compute node: TP=4 x PP=3, served model 
 
 It runs `--enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo`. Answers come back in `content` and
 Ergo's reasoning in `reasoning_content`. To turn thinking off, send `chat_template_kwargs: {"enable_thinking": false}`.
+A turn that never closes its reasoning block, and ends with its end token, answers with that text: Ergo sometimes
+writes its answer without the (empty) reasoning block, which left Codex with "no last agent message" (#20; 5 of 356
+Codex answer turns in job 9160006, each the answer itself). A turn cut by `max_tokens` stays reasoning (a thought is
+no answer), and so does every turn of a request with `include_reasoning: false`. Non-streaming responses, and `/v1/responses`' `response.completed`, move the text
+from `reasoning_content` to `content`; a stream has already sent it as reasoning, so it sends it again as content at
+the end. A turn whose reasoning holds a call's `<ctrl3>`/`<ctrl4>` stays reasoning, so that the call's JSON never
+becomes the answer. `ERGO_PARSER_PROMOTE_REASONING=0` keeps every such turn reasoning only, as upstream vLLM's parsers
+do. `ERGO_PARSER_RECOVER=1` (off by default) parses a call the model opens while still reasoning, toy-027's
+`<ctrl3>{"name":...,"arguments":<ctrl2>{...}}<ctrl4>`: the `<ctrl3>` ends reasoning and opens the call, and control
+tokens inside a call body are dropped. No output of job 9160006 had that shape (0 of 2,137).
 Startup takes about 9.5 min cold and 2.5–4 min warm; `/health` reports readiness.
 
 **Compatibility, verified on a node** (jobs 9158521, 9158615, 9158755; `scripts/probe_api.py`, ExaForge `vllm_probe.py smoke`):
@@ -311,6 +322,44 @@ every probe check; its quality beyond that is untested (#6, #17).
 per endpoint, ≈90 per node, **≈4.3× the long-context density of a 1-node endpoint**; vLLM reports 67.9 concurrent 128K requests.
 All probes pass, and it was ready 100 s after staging. For long-horizon agents, prefer 2-node endpoints.
 Prefill runs at about 3.3K tokens/s, so re-prefilling an evicted 60K context costs about 18 s.
+
+**Tool-call probe (#20).** `scripts/toolcall_probe.py` measures how often Ergo's control tokens come out malformed
+in agent turns, and what the `ergo` parsers make of them:
+
+```bash
+# on a node, against a server (frameworks python: source scripts/env.sh): raw outputs, control tokens kept
+python3 scripts/toolcall_probe.py run http://localhost:8000 --n 500 --parallel 64 --time-budget 720 --out raw.jsonl
+# anywhere with the frameworks module: classify, replay through the parsers as the server does, report
+PYTHONPATH=plugin python scripts/toolcall_probe.py classify raw.jsonl --json report.json
+```
+
+- **Request set.** `run` samples `scripts/data/toolcall_requests.jsonl`, with each harness's turn 1 (a call is
+  expected) and the turn after one tool result. The harnesses are OpenClaude (chat completions), Codex (Responses)
+  and Claude Code (Messages). The requests are the ones the CLIs sent through `exaforge swarm run` to a recording
+  mock, converted with vLLM's own Responses and Messages code, and they render to the very prompts of the failed
+  swarm tasks (3170 tokens for toy-027, 3310 for toy-005).
+- **Sampling.** None of the harnesses sends temperature or top_p, so the server applies `generation_config.json`:
+  1.0 and 0.99. `run` samples at those by default.
+- **Output.** `classify` puts each output in a class from its token ids (a call, `<ctrl3>` before `<ctrl2>`, no
+  `<ctrl2>`, no `<ctrl3>` or `<ctrl4>`, bad JSON, several calls, plain content, truncated, other). It replays
+  each output through the `DelegatingParser` that `--reasoning-parser ergo --tool-call-parser ergo` builds:
+  streamed one token per delta, in merged deltas, and non-streaming. It then reports, per class and per request,
+  what an agent received.
+- **Node run:** `qsub -A <project> -v VARIANTS=toolcall,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh` should take
+  about 25 min: a 9–10 min cold start, at most 12 min of capture (up to 500 outputs per request), classification
+  and the stop. The results go to `toolcall_classes.txt` and `toolcall_report.json`.
+- **Status:** job 9160006 sampled 2,137 outputs, about 356 per request. Calls (1,007) and answers (1,123) parsed
+  on every path. The losses were the malformed outputs:
+  - 5 turns that never closed reasoning, 1.4% of Codex's answer turns. They now answer with that text (see Serving
+    agents).
+  - one call without `<ctrl3>` and without its name;
+  - one call whose body is missing a quote.
+  - No output had toy-027's shape. On CPU the replay turns toy-027's 31-token output into exactly the answer
+    OpenClaude got; with `ERGO_PARSER_RECOVER=1` it becomes its call.
+
+  The parser bugs the probe found are fixed and tested in `tests/chat/`: `test_toolcall_classify.py`,
+  `test_parser_splits.py` (any split into deltas parses as one token per delta, and as non-streaming) and
+  `test_parser_golden.py` (well-formed turns parse as before).
 
 **Validate a deployment unattended:**
 `qsub -A <project> -v VARIANTS="eager fp8kv",TESTS=1,AGENTS=1,ERGO_MAX_MODEL_LEN=131072 scripts/pbs_serve_probe.sh`
@@ -418,6 +467,43 @@ to launch, so pair it with `AGENT_BUDGET=420`. In 9 minutes contexts reach only 
 - **ExaForge #22:** the knee is the S at which **lost** and the TTFT tail climb, then preemptions. The admission limit
   per endpoint is the largest S below it; at S above `max_num_seqs` (64), waiting requests show the batch cap instead.
 - **Status:** written and tested on CPU; the node runs are pending.
+### NaN hunt (#20)
+
+Job 9159870 got HTTP 400 `Out of range float values are not JSON compliant: nan` for two of 24 greedy requests with
+`logprobs`, which a rerun on the same server did not repeat. To find where the NaN enters:
+
+- **`ERGO_NAN_CHECK=1`** (server env) checks `torch.isfinite` at every stage boundary of every layer: QKV, QK-norm +
+  RoPE, attention, `wo`, both residual-norm boundaries, layer 0's dense MLP, and in the MoE the shared expert, router
+  logits, routes, remap, GEMM1, ReLU², GEMM2, the per-expert norm + gather and the all-reduce; plus each stage's input,
+  the final norm and the logits. Permuted MoE buffers are checked only on the rows the kernels write, and remap's
+  bookkeeping is validated (each local route on its own row, inside its expert's segment). The first non-finite site
+  of a forward pass is logged at ERROR, once per (layer, site), with the ranks, rows, tokens and positions, the MoE
+  routes, and whether the site's inputs were finite. Every line starts with `ERGO_NAN`. Each check syncs, so serve
+  eagerly. Off, nothing runs: the call sites are `if` guards.
+- **`ERGO_NAN_REPLAY=1`** also reruns each local kernel on the same inputs and compares bit for bit, which catches
+  races and reads of unowned memory that leave finite garbage. Collectives and the attention op are never rerun: a
+  rerun on one rank would hang the others, and attention writes the KV cache. **`ERGO_NAN_DUMP=<dir>`** saves a small `.pt` per
+  report.
+- **`scripts/nan_probe.py run <url> --out nan.jsonl --passes c16x2,c1x1`** sends the quality prompt set in passes (16
+  at once twice, then one at a time) and counts the NaN responses per prompt and pass. **`reports serve.log
+  --requests nan.jsonl`** summarizes the server's reports and flags NaN responses that no report covers (a NaN after
+  the logits).
+
+**On a node:** `qsub -A <project> -v VARIANTS=nanhunt,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh` (~50 min). It
+serves with the checks and replays on, Triton kernels first, then the torch path (`ERGO_TRITON=0`), and runs the probe
+right after each start (`NANHUNT_PASSES`, `NANHUNT_MAX_TOKENS`, `NANHUNT_DEADLINE`, `NANHUNT_REPLAY`, `NANHUNT_BUDGET`).
+Each variant's `nanhunt.txt` has the first-NaN sites; `ergo_nan.log` has the raw lines.
+**Against transformers' Ergo** (#6): `qsub -A <project> -v VARIANTS=hfref,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh`
+(~35 min).
+- Before any server starts, `scripts/hf_reference_logits.py` runs the real checkpoint through transformers' own Ergo
+  modules, one layer at a time on tile 0. It uses the `~/.venvs/ergo-ref` venv (transformers 5.26.0; recipe in
+  `tests/reference/test_hf_forward.py`).
+- Then two servers get the same token ids as prompt-logprob requests: one with the plugin's BF16 logits, one with FP32
+  logits (`--hf-overrides '{"head_dtype":"float32"}'`).
+- `summary.txt` gives top-1 agreement and |Δlogprob| per prompt and overall.
+
+`docs/reference_audit.md` lists every difference between the two implementations, and the CPU tests that cover each
+(`tests/reference/`).
 
 ## Gotchas
 

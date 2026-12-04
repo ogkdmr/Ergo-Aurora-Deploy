@@ -6,12 +6,13 @@ and pipeline parallelism (only the fp32 residual crosses stage boundaries).
 """
 
 from collections.abc import Iterable
+from functools import partial
 
 import torch
 from torch import nn
 
 from vllm.config import VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import get_pp_group, get_tensor_model_parallel_rank
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
@@ -28,7 +29,7 @@ from vllm.model_executor.models.interfaces import SupportsPP
 from vllm.model_executor.models.utils import PPMissingLayer, make_layers
 from vllm.sequence import IntermediateTensors
 
-from . import ops
+from . import nan_check, ops
 from .moe import ErgoMoE
 from .ops import InterleavedRope, relu2, residual_coefficients, residual_norm, rms_norm, scope
 
@@ -40,6 +41,7 @@ def _p(*shape, dtype=torch.float32):
 class ErgoAttention(nn.Module):
     def __init__(self, config, layer_id, cache_config, max_pos, prefix):
         super().__init__()
+        self.layer_id = layer_id
         self.head_dim = config.head_dim
         self.eps = config.rms_norm_eps
         is_local = config.is_local_layer(layer_id)
@@ -67,13 +69,27 @@ class ErgoAttention(nn.Module):
     def forward(self, positions, x):
         with scope("attn_wqkv"):
             qkv, _ = self.wqkv(x)
+        if nan_check.ENABLED:
+            nan_check.check(self.layer_id, "attn.qkv", {"qkv": qkv}, inputs={"x": x},
+                            replay=partial(self.wqkv, x))
         with scope("attn_qknorm_rope"):
             q, k = self._qk_norm_rope(positions, qkv)
             v = qkv[:, self.q_size + self.kv_size:].contiguous()
+        if nan_check.ENABLED:
+            nan_check.check(self.layer_id, "attn.qk_norm_rope", {"q": q, "k": k}, inputs={"qkv": qkv},
+                            replay=partial(self._qk_norm_rope, positions, qkv))
         with scope("attn_core"):
             o = self.attn(q, k, v)
+        if nan_check.ENABLED:  # never replayed: the op writes K and V into the KV cache, and a rerun would
+            # overwrite this step's write, hiding a faulty one and changing later steps
+            nan_check.check(self.layer_id, "attn.core", {"o": o}, inputs={"q": q, "k": k, "v": v},
+                            extra=partial(nan_check.kv_cache_report, self.attn),
+                            note="attention also reads the KV cache, scanned below")
         with scope("attn_wo_allreduce"):
             out, _ = self.wo(o)
+        if nan_check.ENABLED:
+            nan_check.check(self.layer_id, "attn.wo", {"out": out}, inputs={"o": o},
+                            note="its GEMM is followed by a TP all-reduce: see the other ranks' reports")
         return out
 
     def _qk_norm_rope(self, positions, qkv):
@@ -95,15 +111,21 @@ class ErgoAttention(nn.Module):
 
 
 class ErgoMLP(nn.Module):
-    def __init__(self, config, prefix):
+    def __init__(self, config, prefix, layer_id=None):
         super().__init__()
+        self.layer_id = layer_id
         n = config.first_dense_intermediate_size
         self.up = ColumnParallelLinear(config.hidden_size, n, bias=False, prefix=f"{prefix}.up")
         self.down = RowParallelLinear(n, config.hidden_size, bias=False, prefix=f"{prefix}.down")
 
     def forward(self, x):
         h, _ = self.up(x)
+        if nan_check.ENABLED:
+            nan_check.check(self.layer_id, "mlp.up", {"h": h}, inputs={"x": x}, replay=partial(self.up, x))
         out, _ = self.down(relu2(h))
+        if nan_check.ENABLED:
+            nan_check.check(self.layer_id, "mlp.down", {"out": out}, inputs={"h": h},
+                            note="its GEMM is followed by a TP all-reduce: see the other ranks' reports")
         return out
 
 
@@ -112,6 +134,7 @@ class ErgoDecoderLayer(nn.Module):
         super().__init__()
         config = vllm_config.model_config.hf_config
         H = config.hidden_size
+        self.layer_id = layer_id
         self.eps = config.rms_norm_eps
         self.dtype = vllm_config.model_config.dtype
         self.attention_norm_weight = _p(H)
@@ -122,8 +145,8 @@ class ErgoDecoderLayer(nn.Module):
         self.post_attention_residual_scale = _p(H)
         self.ffn_norm_weight = _p(H)
         self.is_moe = config.is_moe_layer(layer_id)
-        self.feed_forward = (ErgoMoE(config, prefix=f"{prefix}.feed_forward") if self.is_moe
-                             else ErgoMLP(config, prefix=f"{prefix}.feed_forward"))
+        self.feed_forward = (ErgoMoE(config, prefix=f"{prefix}.feed_forward", layer_id=layer_id) if self.is_moe
+                             else ErgoMLP(config, prefix=f"{prefix}.feed_forward", layer_id=layer_id))
         self.post_ffn_norm_weight = _p(H)
         self.post_ffn_residual_scale = _p(H)
         self._coefs = None
@@ -137,21 +160,37 @@ class ErgoDecoderLayer(nn.Module):
     def forward(self, positions, residual, attn_input, next_norm_weight):
         (ab, ar), (fb, fr) = self.coefs()
         attn_out = self.attention(positions, attn_input)
+        if nan_check.ENABLED:
+            residual_in = residual
         with scope("residual_norm"):
             residual, ffn_input = residual_norm(
                 attn_out, residual,
                 self.post_attention_norm_weight, ab, ar, self.ffn_norm_weight,
                 self.eps, self.dtype)
+        if nan_check.ENABLED:
+            nan_check.check(self.layer_id, "residual_norm.attn", {"residual": residual, "ffn_input": ffn_input},
+                            inputs={"attn_out": attn_out, "residual_in": residual_in},
+                            replay=partial(residual_norm, attn_out, residual_in, self.post_attention_norm_weight,
+                                           ab, ar, self.ffn_norm_weight, self.eps, self.dtype))
         shared = shared_scale = None
         if self.is_moe:
             out, shared = self.feed_forward(ffn_input)
             shared_scale = self.feed_forward.shared_expert_output_norm_scale
         else:
             out = self.feed_forward(ffn_input)
+        if nan_check.ENABLED:
+            residual_in = residual
         with scope("residual_norm"):
-            return residual_norm(out, residual, self.post_ffn_norm_weight, fb, fr,
-                                 next_norm_weight, self.eps, self.dtype,
-                                 shared=shared, shared_scale=shared_scale)
+            residual, hidden = residual_norm(out, residual, self.post_ffn_norm_weight, fb, fr,
+                                             next_norm_weight, self.eps, self.dtype,
+                                             shared=shared, shared_scale=shared_scale)
+        if nan_check.ENABLED:
+            nan_check.check(self.layer_id, "residual_norm.ffn", {"residual": residual, "next_hidden": hidden},
+                            inputs={"ffn_out": out, "shared": shared, "residual_in": residual_in},
+                            replay=partial(residual_norm, out, residual_in, self.post_ffn_norm_weight, fb, fr,
+                                           next_norm_weight, self.eps, self.dtype, shared=shared,
+                                           shared_scale=shared_scale))
+        return residual, hidden
 
 
 class ErgoModel(nn.Module):
@@ -173,20 +212,30 @@ class ErgoModel(nn.Module):
             lambda prefix: ErgoDecoderLayer(vllm_config, int(prefix.split(".")[-1]), prefix),
             prefix=f"{prefix}.layers")
         self.norm_weight = _p(config.hidden_size) if pp.is_last_rank else None
+        if nan_check.ENABLED:
+            nan_check.configure(pp.rank_in_group, get_tensor_model_parallel_rank())
 
     def embed_input_ids(self, input_ids):
         return self.embed_tokens(input_ids)
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
         pp = get_pp_group()
+        if nan_check.ENABLED:
+            nan_check.begin_pass(positions)
         if pp.is_first_rank:
             if inputs_embeds is None:
                 inputs_embeds = self.embed_input_ids(input_ids)
             residual = inputs_embeds.float()
         else:
             residual = intermediate_tensors["residual"]
+        if nan_check.ENABLED:
+            nan_check.check(self.start_layer, "embed" if pp.is_first_rank else "pp_input", {"residual": residual},
+                            note="the embedding rows" if pp.is_first_rank else
+                            "received from the previous pipeline stage: compare its last residual_norm.ffn")
         hidden = rms_norm(residual, self.layers[self.start_layer].attention_norm_weight,
                           self.eps).to(self.dtype)
+        if nan_check.ENABLED:
+            nan_check.check(self.start_layer, "attention_norm", {"hidden": hidden}, inputs={"residual": residual})
         for i in range(self.start_layer, self.end_layer):
             if i + 1 < self.end_layer:
                 next_w = self.layers[i + 1].attention_norm_weight
@@ -197,6 +246,8 @@ class ErgoModel(nn.Module):
             residual, hidden = self.layers[i](positions, residual, hidden, next_w)
         if not pp.is_last_rank:
             return IntermediateTensors({"residual": residual})
+        if nan_check.ENABLED:
+            nan_check.check(self.end_layer - 1, "final_norm", {"hidden": hidden}, inputs={"residual": residual})
         return hidden
 
 
@@ -226,7 +277,11 @@ class ErgoForCausalLM(nn.Module, SupportsPP):
         return self.model(input_ids, positions, intermediate_tensors, inputs_embeds)
 
     def compute_logits(self, hidden_states):
-        return self.logits_processor(self.lm_head, hidden_states)
+        logits = self.logits_processor(self.lm_head, hidden_states)
+        if nan_check.ENABLED and logits is not None:
+            nan_check.check(self.model.end_layer - 1, "logits", {"logits": logits}, inputs={"hidden": hidden_states},
+                            rows="other", note="the LM head and its TP gather")
+        return logits
 
     # ---- weights ---------------------------------------------------------
     _LAYER_MAP = {

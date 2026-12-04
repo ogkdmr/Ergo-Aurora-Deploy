@@ -2,6 +2,7 @@
 
 import contextlib
 import os
+import weakref
 
 import torch
 
@@ -9,6 +10,9 @@ _SCOPES = os.environ.get("ERGO_PROFILE_SCOPES", "0") == "1"
 # Fused Triton kernels (triton_ops.py) instead of the eager torch ops below.
 # On by default; ERGO_TRITON=0 selects the torch reference path.
 USE_TRITON = os.environ.get("ERGO_TRITON", "1") == "1"
+# ERGO_ZERO_MOE_BUFFERS=1: the MoE grouped GEMMs write into torch.zeros buffers (moe.py), so a row a kernel leaves
+# unwritten reads as 0, not stale memory. An A/B switch for the NaN hunt (job 9159870); off by default.
+ZERO_MOE_BUFFERS = os.environ.get("ERGO_ZERO_MOE_BUFFERS", "0") == "1"
 
 
 def scope(name: str):
@@ -27,22 +31,56 @@ def relu2(x: torch.Tensor) -> torch.Tensor:
     return torch.relu(x).square()
 
 
+# One cos/sin table per (head_dim, theta, max_pos, device), shared by every local layer: each table
+# is max_pos x head_dim/2 x 2 fp32, so per-layer copies cost ~1 GiB per tile at 128K positions and ~8 GiB
+# at Ergo's full 1M, which vLLM then takes out of the KV cache. The cache holds the tables weakly: the
+# InterleavedRope instances own them, so they go with the last layer that uses them (a model reload with
+# another max_model_len does not keep the old ones).
+class _RopeTables:
+    __slots__ = ("cos", "sin", "__weakref__")
+
+    def __init__(self, cos: torch.Tensor, sin: torch.Tensor) -> None:
+        self.cos, self.sin = cos, sin
+
+
+_ROPE_TABLES: "weakref.WeakValueDictionary[tuple, _RopeTables]" = weakref.WeakValueDictionary()
+
+
+def _resolved(device) -> torch.device:
+    """`device` with its index: an accelerator without one (torch.device("xpu")) means the current one."""
+    d = torch.device(device)
+    if d.type != "cpu" and d.index is None:
+        backend = getattr(torch, d.type, None)
+        if backend is not None and hasattr(backend, "current_device"):
+            d = torch.device(d.type, backend.current_device())
+    return d
+
+
 class InterleavedRope:
-    """GPT-J style (interleaved, non-neox) RoPE in fp32, built lazily on device."""
+    """GPT-J style (interleaved, non-neox) RoPE in fp32, built lazily on device, shared across layers."""
 
     def __init__(self, head_dim: int, theta: float, max_pos: int) -> None:
         self.head_dim, self.theta, self.max_pos = head_dim, theta, max_pos
         self.cos = self.sin = None
+        self._tables = None   # keeps the shared tables alive while this layer exists
 
-    def _build(self, device):
-        inv = 1.0 / (self.theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.float64,
-                                                  device=device) / self.head_dim))
-        t = torch.arange(self.max_pos, dtype=torch.float64, device=device)
-        f = torch.outer(t, inv)
-        self.cos, self.sin = f.cos().float(), f.sin().float()
+    def _build(self, device: torch.device):
+        key = (self.head_dim, float(self.theta), self.max_pos, device)
+        tables = _ROPE_TABLES.get(key)
+        if tables is None:
+            inv = 1.0 / (self.theta ** (torch.arange(0, self.head_dim, 2, dtype=torch.float64,
+                                                      device=device) / self.head_dim))
+            t = torch.arange(self.max_pos, dtype=torch.float64, device=device)
+            f = torch.outer(t, inv)
+            tables = _RopeTables(f.cos().float(), f.sin().float())
+            del f
+            _ROPE_TABLES[key] = tables
+        self._tables = tables
+        self.cos, self.sin = tables.cos, tables.sin
 
     def tables(self, device) -> tuple[torch.Tensor, torch.Tensor]:
         """cos/sin [max_pos, head_dim/2] fp32 on `device`."""
+        device = _resolved(device)
         if self.cos is None or self.cos.device != device:
             self._build(device)
         return self.cos, self.sin
