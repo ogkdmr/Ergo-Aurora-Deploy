@@ -10,7 +10,8 @@
 #   qsub -A <project> [-v AEGIS_ENV=<env>,AEGIS_CONFIG=<yaml>,EXAFORGE=<repo>,SERVED=<name>] scripts/pbs_aegis_validate.sh
 # Steps: `aegis launch` in this allocation -> on EVERY endpoint at once, ExaForge `vllm_probe.py
 # smoke` (plus, for Ergo, scripts/probe_api.py and `--expect-reasoning`) -> optional checks below
-# -> shutdown. The job exits 1 if any probe or check fails.
+# -> shutdown. The job exits 1 if any probe or check fails, or if fewer endpoints come up than
+# the config's instances (EXPECT=<n> overrides that count).
 # KVCAP=1 adds a KV-capacity probe (KV_LEN, KV_CAP_LEVELS, KV_MAX_TOKENS) on the first endpoint.
 # SWARM=1 runs ExaForge's toy swarm from this node with every endpoint as a BASE_URL, once per
 # harness in SWARM_HARNESSES (default openclaude; also claude_code codex pi hermes):
@@ -57,7 +58,16 @@ fi
 SERVED=${SERVED:-ergo}
 EPS=(${(f)"$(grep . $OUT/endpoints.txt)"})
 NEP=${#EPS}
-echo "endpoints: $NEP (${EPS[*]})" | tee -a $S
+# Aegis exits 0 once some instances are healthy; the config says how many should be.
+WANT=${EXPECT:-$($PY -c 'import sys
+from aegis.config import load_config
+print(sum(m.instances for m in load_config(sys.argv[1]).models))' $AEGIS_CONFIG 2>/dev/null)}
+echo "endpoints: $NEP of ${WANT:-?} (${EPS[*]})" | tee -a $S
+fails=0
+if [[ $WANT != <1-> ]] || (( NEP < WANT )); then
+  echo "FAIL: $NEP healthy endpoint(s), but the config asks for ${WANT:-an unknown number}" | tee -a $S
+  fails=1
+fi
 
 # Probe all endpoints at once: about 1.5 min each, so 16 in series would take ~25 min.
 probe_one() {   # $1 = HOST:PORT -> $OUT/probe_<tag>.sum (report) and .rc (failure count)
@@ -84,13 +94,14 @@ probe_one() {   # $1 = HOST:PORT -> $OUT/probe_<tag>.sum (report) and .rc (failu
 step "probe $NEP endpoint(s) in parallel"
 for EP in $EPS; do probe_one $EP & done
 wait
-fails=0
+pf=0
 for EP in $EPS; do
   tag=${EP//[:\/]/_}
   cat $OUT/probe_$tag.sum >> $S
-  f=$(cat $OUT/probe_$tag.rc 2>/dev/null); fails=$((fails + ${f:-1}))   # no .rc: count it failed
+  f=$(cat $OUT/probe_$tag.rc 2>/dev/null); pf=$((pf + ${f:-1}))   # no .rc: count it failed
 done
-echo "probe failures: $fails" | tee -a $S
+fails=$((fails + pf))
+echo "probe failures: $pf" | tee -a $S
 
 if [[ ${KVCAP:-0} == 1 ]]; then   # KV capacity on the first endpoint (issues #7, #16, #17)
   EP=${EPS[1]}
