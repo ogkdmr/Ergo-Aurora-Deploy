@@ -40,16 +40,24 @@ class Handler(BaseHTTPRequestHandler):
         pass
 HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
 """
-# Enough of a vLLM for the real needle and quality probes, on the port in argv[1]: /v1/models (max_model_len from
+# Enough of a vLLM for the real needle, quality and NaN probes, on the port in argv[1]: /v1/models (max_model_len from
 # ERGO_MAX_MODEL_LEN, as serve_ergo.sh would pass it), /tokenize (a token per word), streamed chat that answers
 # the needle, and greedy chat with logprobs. Given `fp8` among its args (the variant's --kv-cache-dtype fp8),
 # its logprobs are 0.01 lower and it takes the runner-up from token 5 on: a near-tie flip, as FP8 KV might.
+# With ERGO_NAN_CHECK=1 it logs nan_check's startup line, and answers its first request for the Rust prompt with
+# vLLM's HTTP 400 for a NaN logprob, logging an ERGO_NAN report as a checked worker would.
 # /v1/completions answers prompt_logprobs: every prompt token at logprob -0.1 (-0.105 given --hf-overrides, as an FP32
 # head would shift it), and HTTP 400 for a NaN (as vLLM, job 9159870) for prompts starting with $FAKE_NAN_TOKEN.
 FAKE_ERGO = """\
-import json, os, re, sys
+import json, os, re, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 FP8 = "fp8" in sys.argv[2:]
+NAN = os.environ.get("ERGO_NAN_CHECK") == "1"
+LOCK, NAN_SENT = threading.Lock(), []
+def log(level, msg):
+    print(f"(Worker_PP1_TP2 pid=77) {level} {time.strftime('%m-%d %H:%M:%S')} [nan_check.py:1] ERGO_NAN {msg}", flush=True)
+if NAN:
+    log("WARNING", "checks on (pp=1 tp=2, replay on, dump off): every stage of every layer is checked")
 LP = -0.105 if "--hf-overrides" in sys.argv[2:] else -0.1
 class Handler(BaseHTTPRequestHandler):
     def send(self, obj, ctype="application/json"):
@@ -91,6 +99,19 @@ class Handler(BaseHTTPRequestHandler):
                        {"choices": [], "usage": {"prompt_tokens": n, "completion_tokens": 1}}):
                 self.wfile.write(f"data: {json.dumps(ev)}\\n\\n".encode())
             return self.wfile.write(b"data: [DONE]\\n\\n")
+        with LOCK:
+            nan = NAN and "Rust function" in text and not NAN_SENT
+            NAN_SENT.append(1) if nan else None
+        if nan:
+            log("ERROR", "#1 first non-finite value of forward pass 3 (1 tokens, positions 9..9): layer=33 "
+                "site=moe.gemm2 pp=1 tp=2")
+            log("ERROR", "#1 NaN first appears at moe.gemm2: its inputs are finite")
+            msg = b'{"error":{"message":"Out of range float values are not JSON compliant: nan","code":400}}'
+            self.send_response(400)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(msg)))
+            self.end_headers()
+            return self.wfile.write(msg)
         seed, content, ids = len(text) % 97, [], []
         for i in range(body["max_tokens"]):
             t = (seed + 7 * i) % 900 + 10
@@ -195,7 +216,8 @@ class Job:
         """Serve FAKE_ERGO, and log each start's arguments and server-side env to `self.starts`."""
         self.starts = self.tmp / "starts.txt"
         (self.tmp / "fake_ergo.py").write_text(FAKE_ERGO)
-        self.serve(f'echo "args=[$*] len=${{ERGO_MAX_MODEL_LEN-unset}} triton=${{ERGO_TRITON-unset}}" >> {self.starts}\n'
+        self.serve(f'echo "args=[$*] len=${{ERGO_MAX_MODEL_LEN-unset}} triton=${{ERGO_TRITON-unset}}'
+                   f' nan=${{ERGO_NAN_CHECK-unset}}" >> {self.starts}\n'
                    f'export ERGO_MAX_MODEL_LEN=${{ERGO_MAX_MODEL_LEN:-65536}}\n'
                    f'exec python3 {self.tmp}/fake_ergo.py $PORT "$@"')
 
@@ -342,8 +364,8 @@ def test_quality_serves_bf16_then_fp8_kv_and_compares_them(job):
     job.fake_ergo()
     r = job.run(VARIANTS="quality", **QUICK)
     assert r.returncode == 0, r.summary
-    assert job.starts.read_text().splitlines() == ["args=[] len=131072 triton=unset",
-                                                   "args=[--kv-cache-dtype fp8] len=131072 triton=unset"]
+    assert job.starts.read_text().splitlines() == ["args=[] len=131072 triton=unset nan=unset",
+                                                   "args=[--kv-cache-dtype fp8] len=131072 triton=unset nan=unset"]
     out = job.repo / "logs" / "serve" / "1"
     for v in ("quality_bf16", "quality_fp8"):
         assert all((out / v / f).stat().st_size for f in ("prefill.jsonl", "needle.jsonl", "quality.jsonl"))
@@ -369,11 +391,13 @@ def test_quality_server_settings_stay_with_their_variant(job):
     r = job.run(VARIANTS="quality_torch eager", **QUICK)
     assert r.returncode == 0, r.summary
     assert "[quality_torch] no quality baseline to compare with" in r.summary
-    assert job.starts.read_text().splitlines() == ["args=[] len=131072 triton=0", "args=[] len=unset triton=unset"]
+    assert job.starts.read_text().splitlines() == ["args=[] len=131072 triton=0 nan=unset",
+                                                   "args=[] len=unset triton=unset nan=unset"]
     job.starts.unlink()
     r = job.run(VARIANTS="quality_torch eager", ERGO_MAX_MODEL_LEN="65536", **QUICK)
     assert r.returncode == 0, r.summary
-    assert job.starts.read_text().splitlines() == ["args=[] len=65536 triton=0", "args=[] len=65536 triton=unset"]
+    assert job.starts.read_text().splitlines() == ["args=[] len=65536 triton=0 nan=unset",
+                                                   "args=[] len=65536 triton=unset nan=unset"]
 
 
 def test_job_fails_when_a_quality_run_fails(job):
@@ -395,6 +419,68 @@ def test_job_fails_when_a_quality_comparison_has_nothing_to_compare(job, tmp_pat
     assert "verdict: NO DATA" in r.summary and "FAIL [quality_fp8] quality compare quality_compare.txt (exit 1)" in r.summary
 
 
+NANHUNT = {"NANHUNT_PASSES": "c4x1,c1x1", "NANHUNT_MAX_TOKENS": "8"}
+
+
+def test_nanhunt_serves_triton_then_torch_with_the_checks_on_and_counts_nan_responses(job):
+    """VARIANTS=nanhunt with the real NaN probe: a server with ERGO_NAN_CHECK=1 and the Triton kernels, then one on
+    the torch path, the NaN switches on neither later variant. Each server's Rust prompt fails once with the NaN 400
+    while the fake logs an ERGO_NAN report: counted in the probe's summary and matched in nanhunt.txt."""
+    job.fake_ergo()
+    job.script(job.repo / "scripts" / "probe_api.py", "print('PASS stub')\n")
+    job.script(job.repo / "scripts" / "kv_probe.py", "import sys\nsys.exit(0)\n")
+    r = job.run(VARIANTS="nanhunt eager", **NANHUNT)
+    assert r.returncode == 0, r.summary   # NaN responses are findings, not a failed job
+    assert job.starts.read_text().splitlines() == ["args=[] len=131072 triton=1 nan=1",
+                                                   "args=[] len=131072 triton=0 nan=1",
+                                                   "args=[] len=unset triton=unset nan=unset"]
+    s, out = r.summary, job.repo / "logs" / "serve" / "1"
+    for v in ("nanhunt_triton", "nanhunt_torch"):
+        assert f"[{v}] nan probe (passes c4x1,c1x1, 8 tokens, no new request after 780 s)" in s
+        assert f"nan probe {v}: 48 requests, 1 nan in 1 prompts, 0 errors, 0 skipped" in s
+        assert "nan failures by prompt: code_rust (c4x1 rep 1)" in s
+        report = (out / v / "nanhunt.txt").read_text()
+        assert "checks on in 1 workers; 1 first non-finite reports (+0 repeats, +0 tallied)" in report
+        assert "layer=33 site=moe.gemm2 | NaN first appears at moe.gemm2: its inputs are finite" in report
+        assert "NaN responses with an ERGO_NAN non-finite report while they ran: 1 of 1" in report
+        assert (out / v / "ergo_nan.log").read_text().count("ERGO_NAN") == 3
+        assert len((out / v / "nan.jsonl").read_text().splitlines()) == 50   # meta, 48 requests, summary
+    assert s.index("[nanhunt_torch] nan probe") < s.index("[eager] probe_api")
+    assert "JOB DONE" in s and "FAIL" not in s
+
+
+def test_nanhunt_triton_turns_triton_on_whatever_the_submitting_shell_set(job):
+    """Copilot (PR #25): nanhunt_triton inherited ERGO_TRITON=0 from the submitting shell, and then both variants ran
+    the torch path. It sets ERGO_TRITON=1 itself."""
+    job.fake_ergo()
+    r = job.run(VARIANTS="nanhunt_triton", ERGO_TRITON="0", **NANHUNT)
+    assert r.returncode == 0, r.summary
+    assert job.starts.read_text().splitlines() == ["args=[] len=131072 triton=1 nan=1"]
+
+
+def test_job_fails_when_the_nan_reports_fail(job):
+    """Copilot (PR #25): only the request probe's exit counted, so a job whose `nan_probe.py reports` crashed passed,
+    with a traceback for its summary. That step's failure fails the job."""
+    job.fake_ergo()
+    job.script(job.repo / "scripts" / "nan_probe.py",
+               "import sys\nif sys.argv[1] == 'reports':\n    raise RuntimeError('a broken parser')\n")
+    r = job.run(VARIANTS="nanhunt_triton", **NANHUNT)
+    assert r.returncode == 1, r.summary
+    assert "FAIL [nanhunt_triton] nan_probe.py reports (exit 1, see nanhunt_triton/nanhunt.txt)" in r.summary
+
+
+def test_nanhunt_probe_time_fits_the_job_budget(job):
+    """The first of two servers gets half of what the budget leaves after the second one's start; the last gets the
+    rest, both capped at NANHUNT_DEADLINE."""
+    job.fake_ergo()
+    r = job.run(VARIANTS="nanhunt", NANHUNT_BUDGET="2000", NANHUNT_DEADLINE="5000", **NANHUNT)
+    assert r.returncode == 0, r.summary
+    first = int(r.summary.split("[nanhunt_triton] nan probe")[1].split("no new request after ")[1].split(" s)")[0])
+    last = int(r.summary.split("[nanhunt_torch] nan probe")[1].split("no new request after ")[1].split(" s)")[0])
+    assert 515 <= first <= 520 and 1780 <= last <= 1790   # (2000 - t - 420 - 540) / 2 and 2000 - t - 210, t ~ 0-10 s
+    r = job.run(VARIANTS="nanhunt", NANHUNT_BUDGET="900", NANHUNT_DEADLINE="300", **NANHUNT)
+    assert "[nanhunt_triton] nan probe (passes c4x1,c1x1, 8 tokens, no new request after 60 s)" in r.summary
+    assert "[nanhunt_torch] nan probe (passes c4x1,c1x1, 8 tokens, no new request after 300 s)" in r.summary
 def hfref_job(job):
     """The fake server, and FAKE_HFREF as the reference step: HFREF_PYTHON is a wrapper that drops the script path
     (the job's `$HFREF_PYTHON scripts/hf_reference_logits.py ...`) and runs FAKE_HFREF; the comparison step still
@@ -416,8 +502,8 @@ def test_hfref_runs_the_reference_first_then_compares_each_server(job):
     seen = json.loads(job.seen.read_text())
     assert seen["mask"] == "0" and seen["server_started"] is False
     assert seen["argv"][-2:] == ["--out", str(job.repo / "logs" / "serve" / "1" / "hfref" / "hf_ref.json")]
-    assert job.starts.read_text().splitlines() == ["args=[] len=unset triton=unset",
-                                                   'args=[--hf-overrides {"head_dtype":"float32"}] len=unset triton=unset']
+    assert job.starts.read_text().splitlines() == ["args=[] len=unset triton=unset nan=unset",
+                                                   'args=[--hf-overrides {"head_dtype":"float32"}] len=unset triton=unset nan=unset']
     s = r.summary
     assert s.index("hfref: transformers reference on tile 0") < s.index("[hfref_bf16] vllm serve")
     out = job.repo / "logs" / "serve" / "1"

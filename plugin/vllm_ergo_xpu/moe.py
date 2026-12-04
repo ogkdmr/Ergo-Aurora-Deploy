@@ -10,6 +10,8 @@ Expert parallelism is done by hand inside the TP group: rank r owns experts
 and the partial sums are all-reduced.
 """
 
+from functools import partial
+
 import torch
 from torch import nn
 
@@ -20,8 +22,21 @@ from vllm.distributed import (
 )
 from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
 
-from . import ops
+from . import nan_check, ops
 from .ops import relu2, rms_norm, scope
+
+
+def _rerun_gemm(alloc, like, **gemm):
+    """nan_check replay: the same grouped-GEMM call into a fresh buffer shaped like `like`."""
+    out = alloc(like.shape, dtype=like.dtype, device=like.device)
+    torch.ops._xpu_C.cutlass_grouped_gemm_interface(ptr_D=out, **gemm)
+    return out
+
+
+def _rerun_act(act_func, gemm1_out):
+    out = torch.empty_like(gemm1_out)
+    act_func(out, gemm1_out)
+    return out
 
 
 class ErgoXpuFusedMoe:
@@ -29,7 +44,7 @@ class ErgoXpuFusedMoe:
     per-expert output RMSNorm inserted before the top-k gather."""
 
     def __init__(self, w13, w13_scales, w2, w2_scales, top_k, expert_map,
-                 norm_scale, eps):
+                 norm_scale, eps, layer_id=None):
         from vllm_xpu_kernels.fused_moe_interface import XpuFusedMoe
 
         self.impl = XpuFusedMoe(
@@ -47,6 +62,7 @@ class ErgoXpuFusedMoe:
         assert self.impl.is_mxfp4 and not self.impl._use_ref
         self.norm_scale = norm_scale  # [E_local, H] fp32
         self.eps = eps
+        self.layer_id = layer_id  # names the layer in nan_check's reports
 
     def __call__(self, hidden_states, topk_weights, topk_ids):
         m = self.impl
@@ -69,6 +85,10 @@ class ErgoXpuFusedMoe:
             total_experts_num=m.total_experts_num,
             local_experts_num=m.local_experts_num,
         )
+        if nan_check.ENABLED:  # remap writes rows [0, total) only; invalid bookkeeping raises (see nan_check)
+            routes = self._routes = nan_check.Routes(topk_ids, topk_weights, m.expert_map,
+                                                     rows_per_expert, unperm_to_perm)
+            total = nan_check.check_remap(self.layer_id, routes, hidden_states, remapped)
         inter = m.inter_size * m.inter_size_scale
         gemm1_out = (torch.zeros if ops.ZERO_MOE_BUFFERS else torch.empty)((n_in, inter), dtype=hidden_states.dtype,
                                                                             device=dev)
@@ -77,8 +97,19 @@ class ErgoXpuFusedMoe:
             ptr_B_scale=m.gemm1_wei_scales, ptr_bias=None, ptr_D=gemm1_out,
             rows_per_expert=rows_per_expert, N=inter, K=hidden_size,
             num_experts=m.num_experts)
+        if nan_check.ENABLED:
+            nan_check.check(self.layer_id, "moe.gemm1", {"gemm1_out": gemm1_out[:total]},
+                            inputs={"remapped": remapped[:total]}, routes=routes, rows="permuted",
+                            replay=partial(_rerun_gemm, torch.empty, gemm1_out, ptr_A=remapped,
+                                           ptr_A_scale=None, ptr_B=m.w13, ptr_B_scale=m.gemm1_wei_scales,
+                                           ptr_bias=None, rows_per_expert=rows_per_expert, N=inter,
+                                           K=hidden_size, num_experts=m.num_experts))
         act = torch.empty_like(gemm1_out)
         m.act_func(act, gemm1_out)
+        if nan_check.ENABLED:
+            nan_check.check(self.layer_id, "moe.act", {"act": act[:total]},
+                            inputs={"gemm1_out": gemm1_out[:total]}, routes=routes, rows="permuted",
+                            replay=partial(_rerun_act, m.act_func, gemm1_out))
         del gemm1_out
         # Rows of non-local routes are never written by the GEMM: the torch
         # path needs them zeroed, the Triton gather skips them via expert_map.
@@ -89,16 +120,34 @@ class ErgoXpuFusedMoe:
             ptr_B_scale=m.gemm2_wei_scales, ptr_bias=None, ptr_D=gemm2_out,
             rows_per_expert=rows_per_expert, N=hidden_size, K=inter,
             num_experts=m.num_experts)
+        if nan_check.ENABLED:
+            nan_check.check(self.layer_id, "moe.gemm2", {"gemm2_out": gemm2_out[:total]},
+                            inputs={"act": act[:total]}, routes=routes, rows="permuted",
+                            replay=partial(_rerun_gemm, alloc, gemm2_out, ptr_A=act, ptr_A_scale=None,
+                                           ptr_B=m.w2, ptr_B_scale=m.gemm2_wei_scales, ptr_bias=None,
+                                           rows_per_expert=rows_per_expert, N=hidden_size, K=inter,
+                                           num_experts=m.num_experts))
         del act
         with scope("moe_expert_norm_gather"):
             if ops.USE_TRITON:
                 from .triton_ops import expert_norm_gather
 
-                return expert_norm_gather(gemm2_out, self.norm_scale, topk_weights,
-                                          topk_ids, m.expert_map, unperm_to_perm,
-                                          self.eps, hidden_states.dtype)
-            return self._norm_gather(gemm2_out, rows_per_expert, topk_weights,
-                                     unperm_to_perm, hidden_states)
+                out = expert_norm_gather(gemm2_out, self.norm_scale, topk_weights,
+                                         topk_ids, m.expert_map, unperm_to_perm,
+                                         self.eps, hidden_states.dtype)
+            else:
+                out = self._norm_gather(gemm2_out, rows_per_expert, topk_weights,
+                                        unperm_to_perm, hidden_states)
+        if nan_check.ENABLED:
+            again = (partial(expert_norm_gather, gemm2_out, self.norm_scale, topk_weights, topk_ids,
+                             m.expert_map, unperm_to_perm, self.eps, hidden_states.dtype)
+                     if ops.USE_TRITON else
+                     partial(self._norm_gather, gemm2_out, rows_per_expert, topk_weights,
+                             unperm_to_perm, hidden_states))
+            nan_check.check(self.layer_id, "moe.expert_norm_gather", {"routed": out},
+                            inputs={"gemm2_out": gemm2_out[:total], "topk_weights": topk_weights},
+                            routes=routes, replay=again)
+        return out
 
     def _norm_gather(self, gemm2_out, rows_per_expert, topk_weights, unperm_to_perm,
                      hidden_states):
@@ -109,9 +158,14 @@ class ErgoXpuFusedMoe:
         row_ids = torch.arange(n_in, device=dev, dtype=ends.dtype)
         eid = torch.searchsorted(ends, row_ids, right=True).clamp_(max=m.num_experts - 1)
         # Ergo: y = bf16(rmsnorm(x) * scale[expert]); zero rows stay zero.
-        gemm2_out = rms_norm(gemm2_out, self.norm_scale[eid], self.eps).to(hidden_states.dtype)
+        normed = rms_norm(gemm2_out, self.norm_scale[eid], self.eps).to(hidden_states.dtype)
+        if nan_check.ENABLED:
+            total = self._routes.total
+            nan_check.check(self.layer_id, "moe.expert_norm", {"normed": normed[:total]},
+                            inputs={"gemm2_out": gemm2_out[:total]}, routes=self._routes,
+                            rows="permuted")
         output = torch.zeros_like(hidden_states)
-        torch.ops._moe_C.moe_gather(output, gemm2_out, topk_weights,
+        torch.ops._moe_C.moe_gather(output, normed, topk_weights,
                                     unperm_to_perm, m.num_experts)
         return output
 
@@ -120,8 +174,9 @@ class ErgoMoE(nn.Module):
     """Sigmoid-routed ReLU^2 MXFP4 experts (EP over the TP group) + a
     TP-sharded shared expert. Returns (routed_sum, shared_pre_norm)."""
 
-    def __init__(self, config, prefix: str = "") -> None:
+    def __init__(self, config, prefix: str = "", layer_id: int | None = None) -> None:
         super().__init__()
+        self.layer_id = layer_id  # names the layer in nan_check's reports
         H = config.hidden_size
         I = config.moe_intermediate_size
         E = config.num_experts
@@ -192,7 +247,8 @@ class ErgoMoE(nn.Module):
                 self.n_local, dtype=torch.int32, device=dev)
             self._kernel = ErgoXpuFusedMoe(
                 self.w13.data, self.w13_scale.data, self.w2.data, self.w2_scale.data,
-                self.top_k, expert_map, self.expert_output_norm_scale.data, self.eps)
+                self.top_k, expert_map, self.expert_output_norm_scale.data, self.eps,
+                layer_id=self.layer_id)
         return self._kernel
 
     # ---- forward ----------------------------------------------------------
@@ -205,23 +261,47 @@ class ErgoMoE(nn.Module):
             if getattr(self, "_gate_f32", None) is None:
                 self._gate_f32 = self.gate_weight.float()
             logits = torch.matmul(x.float(), self._gate_f32.t())
-            return route(logits, self.router_bias, self.top_k, self.scaling)
+            if nan_check.ENABLED:
+                nan_check.check(self.layer_id, "moe.router_logits", {"logits": logits}, inputs={"x": x},
+                                replay=partial(torch.matmul, x.float(), self._gate_f32.t()))
+            w, ids = route(logits, self.router_bias, self.top_k, self.scaling)
+            if nan_check.ENABLED:
+                nan_check.check_routes(self.layer_id, logits, w, ids, self.num_experts,
+                                       replay=partial(route, logits, self.router_bias, self.top_k, self.scaling))
+            return w, ids
         logits = torch.matmul(x.float(), self.gate_weight.float().t())
+        if nan_check.ENABLED:
+            nan_check.check(self.layer_id, "moe.router_logits", {"logits": logits}, inputs={"x": x},
+                            replay=partial(torch.matmul, x.float(), self.gate_weight.float().t()))
         scores = torch.sigmoid(logits)
         _, ids = torch.topk(scores + self.router_bias, self.top_k, dim=-1, sorted=False)
         w = scores.gather(1, ids)
         w = w / w.sum(-1, keepdim=True).clamp_min(1e-20) * self.scaling
-        return w.float().contiguous(), ids.to(torch.int32).contiguous()
+        w, ids = w.float().contiguous(), ids.to(torch.int32).contiguous()
+        if nan_check.ENABLED:
+            nan_check.check_routes(self.layer_id, logits, w, ids, self.num_experts)
+        return w, ids
 
     def forward(self, x: torch.Tensor):
         with scope("moe_shared_expert_allreduce"):
             up, _ = self.shared_up_proj(x)
             shared, _ = self.shared_down_proj(relu2(up))
+        if nan_check.ENABLED:
+            nan_check.check(self.layer_id, "moe.shared_up", {"up": up}, inputs={"x": x},
+                            replay=partial(self.shared_up_proj, x))
+            nan_check.check(self.layer_id, "moe.shared_down", {"shared": shared}, inputs={"up": up},
+                            note="its GEMM is followed by a TP all-reduce: see the other ranks' reports")
         with scope("moe_route"):
             topk_w, topk_ids = self.route(x)
         with scope("moe_experts"):
             routed = self._get_kernel()(x.contiguous(), topk_w, topk_ids)
         if self.tp_size > 1:
+            if nan_check.ENABLED:
+                local = routed  # the XPU all-reduce is out of place: this rank's partial sum
             with scope("moe_allreduce"):
                 routed = tensor_model_parallel_all_reduce(routed)
+            if nan_check.ENABLED:
+                nan_check.check(self.layer_id, "moe.routed_allreduce", {"routed": routed},
+                                inputs={"local_routed": local},
+                                note="this rank's partial sum is finite: another rank's, or the all-reduce")
         return routed, shared

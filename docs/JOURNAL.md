@@ -557,3 +557,66 @@ Copilot found three bugs in the #20 fixes. Each is fixed by its own commit, and 
 - **Recovery dropped typed text** (P2). With `ERGO_PARSER_RECOVER=1`, a `<ctrl2>` the model typed in an argument was dropped non-streaming. The non-streaming reasoning pass now reads the ids. Any pass without them (the tool pass re-parses text) runs without the recovery's rules.
 - **A call named `123` failed the request** (P2), even with `tool_choice: "none"`: vLLM built a `FunctionCall` from it, which raised. A name that is not a string is now no call, and the reasoning pass applies `tool_choice: "none"` before it builds any call.
 - **Tests:** frameworks 393 passed, 29 skipped; CPU CI 95 passed, 18 skipped. The node corpus replays clean in full (`ERGO_NODE_CORPUS=all`).
+## 2026-12-04: where the NaN logprobs come from (#20; branch `nan-hunt`)
+- **Evidence:** job 9159870's first BF16 quality run (the entry above). Its two NaN failures came on a fresh server that had served only the three prefill rows; the requests ran one at a time, at 128 tokens, with `logprobs` and `top_logprobs: 5`. vLLM had a NaN logprob to serialize, so some step's logits held a NaN; the rerun and the FP8 server had none.
+  - What the hunt adds from that server's log: vLLM ran with async scheduling, FlashAttention 2 and 64-token KV blocks.
+  - The rerun's drift is part of the evidence too. Only 9 of 22 outputs were identical, 8 of 13 flips were wider than 0.5 nats, and |Δlogprob| reached 0.47 on shared prefixes: finite corruption from the same bug would look like this. Issue #20 has two more symptoms that may be the same bug: a tool call that leaked as text, and missing answers.
+  - Ruled out: garbage in fresh KV blocks (vLLM allocates the cache with `torch.zeros`).
+- **Method: `ERGO_NAN_CHECK=1`** (`plugin/vllm_ergo_xpu/nan_check.py`).
+  - **Off,** it costs nothing. The switch is read once at import, and every call site in `model.py` and `moe.py` is an `if nan_check.ENABLED:` guard, so the forward pass runs the same kernels in the same order. A CPU test makes `torch.isfinite` raise and runs the instrumented MoE, attention and decoder layer with the flag off.
+  - **On,** `torch.isfinite(...).all()` runs at every stage boundary of every layer, each with a host sync, so the server must be eager:
+    - per stage: `embed` or `pp_input`, `attention_norm`, `final_norm`, `logits`;
+    - attention: `attn.qkv`, `attn.qk_norm_rope`, `attn.core`, `attn.wo`;
+    - the residual stream: `residual_norm.attn`, `residual_norm.ffn`;
+    - layer 0: `mlp.up`, `mlp.down`;
+    - the MoE: `moe.shared_up`, `moe.shared_down`, `moe.router_logits`, `moe.route` (weights finite, ids in range and distinct), `moe.remap`, `moe.gemm1`, `moe.act`, `moe.gemm2`, `moe.expert_norm` (torch path only), `moe.expert_norm_gather`, and `moe.routed_allreduce` (compared with this rank's partial sum).
+  - **Reports.** The first failing site of a forward pass is logged at ERROR, once per (layer, site), on lines that start with `ERGO_NAN #<n>`:
+    - where: the layer, PP and TP rank, site and shapes;
+    - what: the non-finite count (NaN vs inf), the first rows with their column range (a lost GEMM tile shows as a block), and the tokens with their positions;
+    - at MoE sites: each token's `topk_ids`, weights, local experts and `unperm_to_perm` row, the permuted row's expert segment, and `rows_per_expert` (sum, min, max);
+    - then the inputs are checked ("NaN first appears at <site>: its inputs are finite", or "came from upstream");
+    - and the site is rerun on the same inputs ("did not reproduce (nondeterministic kernel)" or "deterministic from these inputs"). Attention also scans the layer's KV cache.
+  - **After a report,** checks stop for the rest of that pass. A later failure at a reported site is one WARNING line, capped per kind. Past the cap, failures are tallied in a line with their count, forward passes and time range (PR #25 review), so nan_probe can still match NaN responses; it calls an unmatched one after a cap inconclusive.
+  - **`ERGO_NAN_REPLAY=1`** reruns every local kernel and compares the two outputs bit for bit; a third run says which one was odd. The collectives are never rerun: a rerun on one rank would hang the others. Neither is the attention op (PR #25 review): it writes the KV cache, so a rerun would overwrite the write under test, and an attention report scans the cache before anything reruns. **`ERGO_NAN_DUMP=<dir>`** saves a small `.pt` per report.
+- **The permuted layout,** from vllm_xpu_kernels 0.1.11.2.dev0+ga692986 (frameworks/2026.1.0):
+  - **The `_use_ref` path** (`moe_utils.ref_fused_moe`) runs the same `remap_hidden_states`, then loops over the local experts in order on rows `[offset, offset + rows_per_expert[e])`.
+  - **`csrc/moe/remap_hidden_states.cpp` at a692986** has two kernels.
+    - The first runs one work item per route. It counts per local expert with work-group atomics in SLM, takes each group's base with a device-scope `fetch_add` on `rows_per_expert`, and writes the route's index within its expert, or -1 for an expert another rank owns.
+    - The second runs one work group per token. An SLM prefix sum gives the segment starts; it writes `start + index` back and copies the token's state to that row.
+  - **Cross-checks:** the kernel's test reference assigns `prefix[e] + offset`, and `moe_gather` skips -1.
+  - **So** remap writes rows `[0, total)`, total = sum(rows_per_expert) = the number of local routes. Expert e sits on `[start_e, start_e + rows_per_expert[e])`. Inside a segment the order is the atomics', which is nondeterministic but harmless to row-wise GEMMs. The grouped GEMMs write the same rows (the xe2 kernel walks the experts by `rows_per_expert`), and rows `[total, T·K)` stay `torch.empty` garbage.
+  - **What is checked:** only rows `[0, total)`. `validate_remap` checks that each local route has its own row inside its expert's segment, every row in `[0, total)` is hit once, `rows_per_expert` matches the routes, and non-local routes are -1; each row is also compared bit for bit with its token's state. A duplicate row is what a remap race would leave.
+- **Hazards found by reading the code, not yet observed:**
+  - **The xe2 grouped GEMM's tile counter can lose tiles** (PVC takes this path: `csrc/utils.h:73-79`).
+    - It hands out tiles from a ticket counter that `grouped_gemm_xe2_interface.hpp:225-226` allocates with `at::empty`. Work group 0 resets it with a relaxed store at kernel start (`grouped_gemm_xe2.hpp:106-113`), and every group `atomicAdd`s it after its first tile (`:208-213`); nothing orders the two.
+    - A group that draws before the reset lands gets a stale ticket. After the reset it can draw a tile of an expert earlier than the one it has moved to. It then computes that tile at a negative `m_coord` in the wrong expert (`:172-174`), and nobody computes the real one. Those rows of `gemm1_out`/`gemm2_out` keep their garbage, finite or NaN, at random.
+    - `moe.gemm1`/`moe.gemm2` would report it: inputs finite, and the replay disagrees. Upstream fix: zero the counter on the host and drop the in-kernel reset.
+  - **`remap_hidden_states.cpp:196-244`:** every work item reads the in-place `joint_inclusive_scan`'s result with no barrier after the scan, so it relies on the scan's own synchronization. Low confidence; `validate_remap` would show `wrong_segment`.
+  - **vLLM's PP send** (`distributed/parallel_state.py:1049-1050`) calls `record_stream` only for CUDA tensors, and the send is non-blocking (`v1/worker/gpu_worker.py:1169`, waited on at the next step). On XPU, the residual's memory could be reused before XCCL has read it; `pp_input` would show it.
+  - **The XPU `relu2_no_mul` maps NaN to 0** (`activation.cpp`: `f > 0 ? f : 0`), while the torch path's `relu2` propagates it. A NaN from GEMM1 can vanish at `moe.act`, which is why the two are checked separately.
+  - **Async scheduling** (on in that job) copies logprobs to the host asynchronously. A NaN response that no report covers points past the logits.
+- **`scripts/nan_probe.py`** (stdlib):
+  - `run` sends the prompt set in passes `c<C>x<R>`: C requests in flight, R repetitions. Each request is quality_probe's: greedy, logprobs and top-5, its own `cache_salt`. It counts the NaN 400s per prompt, repetition and pass (and a NaN logprob inside a 200 response, which `quality_probe.parse_choice` now rejects), and logs every request as a JSONL row with its start and end. `--deadline-s` stops new requests.
+  - `reports` parses the server log's `ERGO_NAN` lines: workers with the checks on; each report's worker, layer, site, verdict and replay; sites by count; nondeterministic kernels by site. It also matches each NaN response with the reports logged while it ran.
+- **`pbs_serve_probe.sh`:** `nanhunt` = `nanhunt_triton` + `nanhunt_torch` (`ERGO_TRITON=0`).
+  - Both servers run with `ERGO_NAN_CHECK=1`, `ERGO_NAN_REPLAY=${NANHUNT_REPLAY:-1}` and `ERGO_NAN_DUMP` in the variant's dir, at 131072 tokens like the failing server.
+  - The probe starts right after `/health`: passes `NANHUNT_PASSES` (default `c16x2,c1x1,c24x2,c8x2`) at `NANHUNT_MAX_TOKENS` (96) tokens.
+  - Each variant writes `nan.jsonl`, `nan.log`, `nanhunt.txt` (the summary) and `ergo_nan.log` (the raw lines), plus lines in `summary.txt`. NaN responses are findings and do not fail the job.
+- **Budget:**
+  - Per server: ~8 min to start, then the probe until `NANHUNT_DEADLINE` (780 s) or the server's share of `NANHUNT_BUDGET` (3300 s from the job's start, keeping ~540 s per server still to start and ~210 s each for a drain and a stop). In-flight requests then drain (hard cap 180 s), and the stop takes ≤ 85 s.
+  - Two servers: ~8 + 13 + 2 + 1.5 min each, about 50 min; still ≤ 55 with 10-minute starts.
+  - Throughput with checks and replays is unknown; eager without checks did 9.4 tok/s per request. Whatever the deadline cuts is counted as skipped, and `NANHUNT_REPLAY=0` buys more requests.
+- **Caveat:** each check syncs, which changes timing. A race that needs host-device overlap could hide. If neither a NaN nor a replay mismatch shows, rerun the probe with the checks off, to see whether they hid it.
+- **Tests:** 43 new, all on CPU.
+  - 24 for nan_check: switches, reports, repeats, skips, replays, dumps, the KV scan, and remap validation on a reference remap (segments shuffled; a duplicate, out-of-range, non-local, wrong-segment and miscounted row).
+  - 9 run the instrumented `moe.py` and `model.py` with plain-torch stand-ins for remap, the grouped GEMM and `moe_gather`. With the flag off, the same kernel calls run and `torch.isfinite` is never called. Each of these is reported at the right layer and site: a NaN from GEMM2, a duplicate remap row, a one-off GEMM fault under replay, NaN router logits, a NaN q-norm weight, a NaN from attention, and a NaN residual.
+  - 8 for nan_probe, and 2 for the job: two servers with the right env, the NaN counted and matched, and the budget split.
+  - Login node, on quality-probes e73e0ee: frameworks python 247 passed, 29 skipped (was 204/29); exaforge-env 136 passed, 16 skipped (was 126/14). Each commit passes ruff and its tests on its own.
+- **Run** from a checkout of `nan-hunt`: `qsub -A ModCon -v VARIANTS=nanhunt,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh`.
+- **Next:** read each variant's `nanhunt.txt`. What the first site would mean:
+  - `moe.gemm1`/`moe.gemm2` with finite inputs and a disagreeing replay: the tile counter;
+  - a `moe.remap` bookkeeping error: a remap race;
+  - `pp_input` while the sending stage's last `residual_norm.ffn` is finite: the PP send;
+  - `attn.core` with a clean KV cache: the attention kernel;
+  - only on `nanhunt_triton`: a Triton kernel;
+  - NaN responses with no report at all: vLLM's sampler or its async output copy.

@@ -9,6 +9,7 @@
 # Submit from the repo root:
 #   qsub -A <project> -v VARIANTS="eager graphs graphs_fp8kv",TESTS=1,AGENTS=1 scripts/pbs_serve_probe.sh
 #   qsub -A <project> -v VARIANTS=quality,AGENTS=0 scripts/pbs_serve_probe.sh   # needles, numerics: BF16 vs FP8 KV
+#   qsub -A <project> -v VARIANTS=nanhunt,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh   # where NaNs enter (#20)
 #   qsub -A <project> -v VARIANTS=hfref,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh   # vLLM vs transformers' Ergo
 # Per variant: `vllm serve` (scripts/serve_ergo.sh) -> per-protocol probe (scripts/probe_api.py)
 # -> ExaForge tool-call smoke -> [headless agents, first variant only, AGENTS=1] -> ExaForge
@@ -26,6 +27,13 @@
 #   run on the torch path, ERGO_TRITON=0) | quality (= quality_bf16 quality_fp8: 35-45 min; pass AGENTS=0) |
 #   needle_long (the needle grid alone at ERGO_MAX_MODEL_LEN, default Ergo's full 1048576; e.g.
 #   NEEDLE_LENGTHS=256k,512k,1000k NEEDLE_DEPTHS=0.5 NEEDLE_TIMEOUT=2700) |
+#   nanhunt_triton / nanhunt_torch (#20: ERGO_NAN_CHECK=1 servers, Triton kernels on / ERGO_TRITON=0, at 131072 tokens;
+#   right after startup, scripts/nan_probe.py sends the quality prompt set in NANHUNT_PASSES (default
+#   c16x2,c1x1,c24x2,c8x2: 16 at once twice, one at a time, ...) with logprobs and NANHUNT_MAX_TOKENS (96), counts the
+#   HTTP 400 NaN responses per prompt and pass, and summarizes the server's ERGO_NAN reports (nanhunt.txt).
+#   ERGO_NAN_REPLAY=NANHUNT_REPLAY (1: rerun each kernel and compare bit for bit). No request starts after
+#   NANHUNT_DEADLINE (780 s) or after this server's share of NANHUNT_BUDGET (3300 s for the whole job, counted from
+#   the job's start) | nanhunt (= nanhunt_triton nanhunt_torch: ~50 min; pass TESTS=0 AGENTS=0).
 #   hfref_bf16 / hfref_fp32head (#6: before any server starts, transformers' Ergo runs the real checkpoint on tile 0
 #   alone, scripts/hf_reference_logits.py with HFREF_PYTHON (default the ergo-ref venv), ~10-15 min, at most
 #   HFREF_TIMEOUT 1500 s. Then each server's prompt logprobs for the same token ids are compared with it: top-1
@@ -36,11 +44,10 @@
 #   quality_bf16), which runs twice for the run-to-run noise floor unless QUALITY_NOISE=0.
 # Results: logs/serve/<jobid>/<variant>/ (summary.txt at the top level first).
 # Exit status: 1 if the tests failed, a variant's server died or stopped answering during any step, a
-# probe step (API probe, ExaForge smoke or bench, KV probe, needle or quality probe, hfref comparison) exited
-# non-zero, the transformers reference failed, a quality comparison had nothing to compare, or a variant is unknown
-# (all listed at the end of summary.txt);
-# the agents' exit codes are only recorded, and so are failed needles and DRIFT verdicts (findings, not
-# broken steps). PORT (8000) is the port.
+# probe step (API probe, ExaForge smoke or bench, KV probe, needle, quality or NaN probe, hfref comparison)
+# exited non-zero, the transformers reference failed, a quality comparison had nothing to compare, or a
+# variant is unknown (all listed at the end of summary.txt); the agents' exit codes are only recorded, and so
+# are failed needles, DRIFT verdicts and NaN responses (findings, not broken steps). PORT (8000) is the port.
 REPO=${PBS_O_WORKDIR:-${0:A:h:h}}
 cd $REPO
 OUT=$REPO/logs/serve/${PBS_JOBID%%.*}
@@ -85,6 +92,8 @@ run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, VENV (the server's own e
                       stop_server; return 1; }
   echo "[$v] healthy after $((SECONDS - t0)) s" | tee -a $S
   grep -h -E "GPU KV cache size|Maximum concurrency|CUDAGraph memory" $V/serve.log | sed 's/^.*\] //' | sort -u | head -4 >> $S
+
+  if has_step nanhunt; then nanhunt_steps $v $V || return 1; fi   # first: right after startup
 
   if has_step probe; then
   step "[$v] probe_api (chat / responses / messages)"
@@ -228,6 +237,34 @@ quality_compare() {  # $1 = variant, $2 = report file, then quality_probe.py com
   return 0
 }
 
+nanhunt_steps() {  # $1 = variant, $2 = its dir. The NaN probe right after startup (nan.jsonl, nan.log), then the
+                   # server's ERGO_NAN reports matched with its NaN responses (nanhunt.txt; the raw lines in
+                   # ergo_nan.log). 1 if the server died.
+  local v=$1 V=$2 passes=${NANHUNT_PASSES:-c16x2,c1x1,c24x2,c8x2} deadline=$(nanhunt_deadline $1)
+  step "[$v] nan probe (passes $passes, ${NANHUNT_MAX_TOKENS:-96} tokens, no new request after $deadline s)"
+  timeout $(( deadline + 180 )) python3 scripts/nan_probe.py run http://localhost:$PORT --label $v --passes $passes \
+      --max-tokens ${NANHUNT_MAX_TOKENS:-96} --deadline-s $deadline --out $V/nan.jsonl > $V/nan.log 2>&1
+  local rc=$?
+  grep -E "^(pass |nan failures|nan probe)" $V/nan.log | cut -c1-240 >> $S
+  grep -h "ERGO_NAN" $V/serve.log > $V/ergo_nan.log
+  python3 scripts/nan_probe.py reports $V/serve.log --requests $V/nan.jsonl > $V/nanhunt.txt 2>&1
+  local reports_rc=$?
+  head -n 20 $V/nanhunt.txt | cut -c1-400 >> $S
+  (( reports_rc )) && fail "[$v] nan_probe.py reports (exit $reports_rc, see $v/nanhunt.txt)"
+  after_step $v "nan probe" $rc
+}
+
+nanhunt_deadline() {  # $1 = variant: its probe's seconds, NANHUNT_DEADLINE (780) or less, so that the job ends within
+                      # NANHUNT_BUDGET (3300 s from its start): every nanhunt server still to go needs a start (~540 s)
+                      # and an equal share, and each one a drain and a stop (~210 s)
+  local i=${VARIANTS[(ie)$1]} after
+  after=${#${(M)VARIANTS[i+1,-1]:#nanhunt*}}
+  local share=$(( (${NANHUNT_BUDGET:-3300} - SECONDS - 210 * (after + 1) - 540 * after) / (after + 1) ))
+  (( share > ${NANHUNT_DEADLINE:-780} )) && share=${NANHUNT_DEADLINE:-780}
+  (( share < 60 )) && share=60
+  echo $share
+}
+
 hfref_reference() {  # once, before any server starts: transformers' Ergo on tile 0 with nothing else on the node
                      # (#6), writing $HFREF; read-bound, ~10-15 min. On failure the hfref servers are skipped.
   mkdir -p $OUT/hfref
@@ -315,6 +352,7 @@ run_agents() {  # $1 = variant dir
 
 VARIANTS=(${=VARIANTS:-eager})
 VARIANTS=(${VARIANTS/#%quality/quality_bf16 quality_fp8}); VARIANTS=(${=VARIANTS})   # the `quality` pair
+VARIANTS=(${VARIANTS/#%nanhunt/nanhunt_triton nanhunt_torch}); VARIANTS=(${=VARIANTS})   # the `nanhunt` pair
 VARIANTS=(${VARIANTS/#%hfref/hfref_bf16 hfref_fp32head}); VARIANTS=(${=VARIANTS})   # the `hfref` pair
 VARIANTS=(${VARIANTS/#%headbench/bench_bf16head bench_fp32head}); VARIANTS=(${=VARIANTS})   # the `headbench` pair
 HFREF=${HFREF_REFERENCE:-$OUT/hfref/hf_ref.json}   # the transformers reference: this job's, or an earlier job's
@@ -349,6 +387,10 @@ for v in $VARIANTS; do
     quality_torch) ERGO_GRAPHS=0; EXTRA=(); STEPS="quality"; VENV=($QLEN ERGO_TRITON=0);;  # Triton vs torch ops
     needle_long)  ERGO_GRAPHS=0; EXTRA=(); STEPS="needle"   # largest single context (#7): Ergo's full 1M
                   VENV=(ERGO_MAX_MODEL_LEN=${ERGO_MAX_MODEL_LEN:-1048576});;   # e.g. NEEDLE_LENGTHS=256k,512k,1000k
+    nanhunt_triton|nanhunt_torch)   # where NaNs enter (#20): every stage checked (plugin/vllm_ergo_xpu/nan_check.py)
+                  ERGO_GRAPHS=0; EXTRA=(); STEPS="nanhunt"
+                  VENV=($QLEN ERGO_NAN_CHECK=1 ERGO_NAN_REPLAY=${NANHUNT_REPLAY:-1} ERGO_NAN_DUMP=$OUT/$v/nan_dump)
+                  [[ $v == nanhunt_torch ]] && VENV+=(ERGO_TRITON=0) || VENV+=(ERGO_TRITON=1);;   # never the shell's
     hfref_bf16)   ERGO_GRAPHS=0; EXTRA=(); STEPS="hfref";;   # #6: vs transformers' Ergo, the plugin's BF16 logits
     hfref_fp32head) ERGO_GRAPHS=0; EXTRA=(--hf-overrides '{"head_dtype":"float32"}'); STEPS="hfref";;   # FP32 logits
     # What FP32 logits cost in decode and prefill: the same serving bench with BF16 and with FP32 logits
