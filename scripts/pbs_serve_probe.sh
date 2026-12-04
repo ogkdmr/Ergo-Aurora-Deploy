@@ -154,7 +154,9 @@ server_is_ours() {  # every process listening on $PORT is in the session that se
 # TOOLCALL_BUDGET (720) s, keeping the raw output ids; TOOLCALL_ARGS adds probe options (e.g. --ctrl-logprobs).
 # Then it classifies them and replays them through the parser (toolcall_classes.txt, toolcall_report.json; about
 # 0.05 s per output, at most TOOLCALL_CLASSIFY_TIMEOUT s; rerun `classify` offline if it ran out). A failed probe
-# or classification fails the job; the classes are findings.
+# or classification fails the job; the classes are findings. `toolcall` serves with strict thinking, the default;
+# `toolcall_nostrict` serves without it (ERGO_STRICT_THINKING=0), as job 9160006 did. Strict thinking should take
+# no_ctrl2 and ctrl3_in_reasoning to 0; its risk is reasoning that runs into max_tokens (finish=length, truncated).
 toolcall_steps() {  # $1 = variant, $2 = its dir; 1 if the server died
   local v=$1 V=$2 budget=${TOOLCALL_BUDGET:-720}
   step "[$v] toolcall_probe run (n ${TOOLCALL_N:-500} per request, ${TOOLCALL_PARALLEL:-64} at a time, ${budget} s)"
@@ -162,6 +164,8 @@ toolcall_steps() {  # $1 = variant, $2 = its dir; 1 if the server died
       --parallel ${TOOLCALL_PARALLEL:-64} --time-budget $budget ${=TOOLCALL_ARGS} --out $V/toolcall_raw.jsonl \
       > $V/toolcall_run.log 2>&1
   local rc=$?
+  { echo "[$v] ERGO_STRICT_THINKING=$ERGO_STRICT_THINKING"
+    grep -m1 -o "Ergo strict thinking: .*" $V/serve.log || echo "[$v] the server logged no strict thinking"; } >> $S
   grep -E "^(WARNING|done)|: [0-9]+ outputs" $V/toolcall_run.log | cut -c1-200 >> $S
   grep -c "^ERROR" $V/toolcall_run.log | sed 's/^/request errors: /' >> $S
   after_step $v "toolcall probe" $rc || return 1
@@ -214,8 +218,10 @@ run_agents() {  # $1 = variant dir
 }
 
 VARIANTS=(${=VARIANTS:-eager})
+STRICT=${ERGO_STRICT_THINKING:-1}   # the job's choice (qsub -v ERGO_STRICT_THINKING=0); toolcall_nostrict turns it off
 for v in $VARIANTS; do
   unset ERGO_PYTHON   # only the `installed` variant sets it
+  export ERGO_STRICT_THINKING=$STRICT
   case $v in
     eager)        ERGO_GRAPHS=0; EXTRA=(); STEPS="probe kv";;
     fp8kv)        ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;
@@ -226,6 +232,7 @@ for v in $VARIANTS; do
     eager_cap)    ERGO_GRAPHS=0; EXTRA=(); STEPS="kvcap";;
     fp8_cap)      ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8); STEPS="kvcap";;
     toolcall)     ERGO_GRAPHS=0; EXTRA=(); STEPS="toolcall";;     # raw tool-call outputs and their parse (#20)
+    toolcall_nostrict) ERGO_GRAPHS=0; EXTRA=(); STEPS="toolcall"; ERGO_STRICT_THINKING=0;;   # as job 9160006
     installed)    ERGO_GRAPHS=0; EXTRA=(); STEPS="probe"   # pip-installed plugin, no PYTHONPATH
                   export ERGO_PYTHON=${ERGO_VENV:-$HOME/.venvs/ergo-plugin}/bin/python;;
     graphs_fp8kv) ERGO_GRAPHS=1; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;

@@ -84,3 +84,16 @@ def test_the_variant_samples_and_classifies(job):
                  "call                     4", "JOB DONE"):
         assert line in r.summary, line
     assert json.loads((out / "toolcall_report.json").read_text())["outputs"][0]["results"]["stream"]
+
+
+def test_toolcall_nostrict_serves_without_strict_thinking_and_says_so(job):
+    """`toolcall` serves with strict thinking (the default), `toolcall_nostrict` without, as job 9160006 did; the
+    summary records each server's setting. The stub server gives the probe nothing, so both probes fail."""
+    seen = job.tmp / "strict.txt"
+    job.serve(f"echo $ERGO_STRICT_THINKING >> {seen}\nexec python3 {job.tmp}/stub_server.py $PORT")
+    r = job.run(VARIANTS="toolcall toolcall_nostrict toolcall")
+    assert seen.read_text().split() == ["1", "0", "1"]
+    for v, value in (("toolcall", "1"), ("toolcall_nostrict", "0")):
+        assert f"[{v}] ERGO_STRICT_THINKING={value}" in r.summary
+        assert f"[{v}] the server logged no strict thinking" in r.summary
+    assert job.run(VARIANTS="toolcall", ERGO_STRICT_THINKING="0") and seen.read_text().split()[-1] == "0"

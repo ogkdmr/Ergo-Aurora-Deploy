@@ -358,7 +358,11 @@ PYTHONPATH=plugin python scripts/toolcall_probe.py classify raw.jsonl --json rep
   what an agent received.
 - **Node run:** `qsub -A <project> -v VARIANTS=toolcall,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh` should take
   about 25 min: a 9–10 min cold start, at most 12 min of capture (up to 500 outputs per request), classification
-  and the stop. The results go to `toolcall_classes.txt` and `toolcall_report.json`.
+  and the stop. The results go to `toolcall_classes.txt` and `toolcall_report.json`. `toolcall` serves with strict
+  thinking (the default), `toolcall_nostrict` without, as job 9160006 did. `VARIANTS="toolcall toolcall_nostrict"`
+  compares the two on one node in about 45 min, and the summary records each server's setting. With strict thinking,
+  `no_ctrl2` and `ctrl3_in_reasoning` must be 0. Its risk is reasoning that runs into `max_tokens` (2048 here),
+  which shows as `truncated` and as `finish length` per request.
 - **Status:** job 9160006 sampled 2,137 outputs, about 356 per request. Calls (1,007) and answers (1,123) parsed
   on every path. The losses were the malformed outputs:
   - 5 turns that never closed reasoning, 1.4% of Codex's answer turns. They now answer with that text (see Serving
