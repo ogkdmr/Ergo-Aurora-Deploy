@@ -12,6 +12,8 @@ Implementation under test is chosen by the plugin's env vars (e.g. ERGO_TRITON).
 """
 import argparse, json, os, platform, subprocess, time
 
+import vllm
+import vllm_ergo_xpu
 from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
 
@@ -71,6 +73,7 @@ def main():
               gpu_memory_utilization=0.95, **kw)
     res = {"tag": a.tag, "git": git_sha(), "host": platform.node(), "tp": a.tp, "pp": a.pp,
            "graph_sizes": a.graph_sizes,
+           "versions": {"vllm_ergo_xpu": vllm_ergo_xpu.__version__, "vllm": vllm.__version__},
            "env": {k: v for k, v in os.environ.items()
                    if k.startswith(("ERGO_", "VLLM_XPU_"))},
            "startup_s": round(time.perf_counter() - t0, 1)}
