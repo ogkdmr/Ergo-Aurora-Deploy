@@ -13,7 +13,9 @@
 # shared-prefix load test (BENCH_LEVELS) -> long-context KV probe (scripts/kv_probe.py,
 # KV_LEN x KV_LEVELS) -> /metrics snapshot. A variant whose server dies is skipped.
 # Variants: eager | fp8kv (--kv-cache-dtype fp8) | graphs (XPU decode graphs) |
-#   graphs_long (graphs + one ~22K-token request: the long-context hang repro) | graphs_fp8kv.
+#   graphs_long (graphs + one ~22K-token request: the long-context hang repro) | graphs_fp8kv |
+#   graphs_cc (graphs + concurrent 22K requests + Claude Code, request logging on) | eager_conc |
+#   eager_cap / fp8_cap (KV capacity: KV_CAP_LEVELS contexts held resident, KV_MAX_TOKENS each).
 # Results: logs/serve/<jobid>/<variant>/ (summary.txt at the top level first).
 REPO=${PBS_O_WORKDIR:-${0:A:h:h}}
 cd $REPO
@@ -77,6 +79,20 @@ run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, EXTRA and STEPS
         --out $V/kv_long.jsonl > $V/kv_long.log 2>&1
     echo "exit $? $(cat $V/kv_long.jsonl 2>/dev/null | cut -c1-200)" >> $S
   fi
+  if has_step kvconc; then   # graph-hang repro: concurrent long prefill + decode
+    step "[$v] kv_probe concurrent 22000-token requests x 2,4 (512 new tokens each)"
+    timeout 900 python3 scripts/kv_probe.py http://localhost:8000 --len 22000 --levels 2,4 \
+        --max-tokens 512 --out $V/kv_conc.jsonl > $V/kv_conc.log 2>&1
+    echo "exit $? $(cat $V/kv_conc.jsonl 2>/dev/null | cut -c1-200)" >> $S
+  fi
+  if has_step kvcap; then   # capacity: all KV_LEVELS contexts resident at once
+    step "[$v] kv_probe capacity (${KV_LEN:-60000} tokens x ${KV_CAP_LEVELS:-16}, ${KV_MAX_TOKENS:-2048} new tokens)"
+    timeout 1500 python3 scripts/kv_probe.py http://localhost:8000 --len ${KV_LEN:-60000} \
+        --levels ${KV_CAP_LEVELS:-16} --max-tokens ${KV_MAX_TOKENS:-2048} \
+        --out $V/kv_cap.jsonl > $V/kv_cap.log 2>&1
+    echo "exit $? $(cat $V/kv_cap.jsonl 2>/dev/null | cut -c1-260)" >> $S
+  fi
+  if has_step agents; then run_agents $V; fi
   if has_step kv; then
   step "[$v] kv_probe (${KV_LEN:-60000}-token contexts x ${KV_LEVELS:-1,16})"
   python3 scripts/kv_probe.py http://localhost:8000 --len ${KV_LEN:-60000} --levels ${KV_LEVELS:-1,16} \
@@ -134,6 +150,10 @@ for v in $VARIANTS; do
     fp8kv)        ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;
     graphs)       ERGO_GRAPHS=1; EXTRA=(); STEPS="probe bench kv";;
     graphs_long)  ERGO_GRAPHS=1; EXTRA=(); STEPS="probe kvlong";;   # long-context hang repro
+    graphs_cc)    ERGO_GRAPHS=1; EXTRA=(--enable-log-requests); STEPS="kvconc agents";;  # concurrency + Claude Code repro
+    eager_conc)   ERGO_GRAPHS=0; EXTRA=(); STEPS="kvconc";;          # control for graphs_cc
+    eager_cap)    ERGO_GRAPHS=0; EXTRA=(); STEPS="kvcap";;
+    fp8_cap)      ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8); STEPS="kvcap";;
     graphs_fp8kv) ERGO_GRAPHS=1; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;
     *) echo "unknown variant $v" | tee -a $S; continue;;
   esac
