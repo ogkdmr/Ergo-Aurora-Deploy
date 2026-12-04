@@ -57,7 +57,7 @@ def tiny_config(**overrides) -> dict:
 
 def release_dtype(name: str) -> torch.dtype:
     """The dtype of a tensor in Amazon-FMR/Ergo-bf16: FP32 embeddings, norms, residual and expert-norm scales and router
-    bias, BF16 everything else."""
+    bias, BF16 everything else (test_mxfp4_dequant.py checks this rule against the real checkpoint's headers)."""
     fp32 = (name == "tok_embeddings.weight" or name.endswith(("norm.weight", ".scale", ".router_bias")))
     return torch.float32 if fp32 else torch.bfloat16
 

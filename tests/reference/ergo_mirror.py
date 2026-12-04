@@ -33,7 +33,7 @@ FP4 = [0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6]
 
 def deq_mxfp4(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     """[..., out, in/2] u8 FP4 (low nibble first) + [..., out, in/32] E8M0 -> fp32. A copy of tests/test_moe.py `deq`,
-    which imports vLLM."""
+    which imports vLLM; test_mxfp4_dequant.py checks that the two agree bit for bit on the real checkpoint."""
     lut = torch.tensor(FP4, device=q.device)
     v = torch.stack([lut[(q & 0xF).long()], lut[(q >> 4).long()]], -1).flatten(-2)
     return v * torch.exp2(s.float() - 127).repeat_interleave(32, -1)
