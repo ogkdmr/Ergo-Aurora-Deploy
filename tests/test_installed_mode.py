@@ -123,6 +123,17 @@ def test_check_accepts_the_plugin_installed_in_the_env(installed_python):
     assert str(Path(installed_python).parents[1]) in r.stdout  # provenance line: the venv's site-packages
 
 
+def test_check_sees_a_pythonpath_checkout_in_safe_path_mode(installed_python, tmp_path):
+    """Copilot: with PYTHONSAFEPATH=1, sys.path[0] is the first PYTHONPATH entry, not the script's directory.
+    The check overwrote it and missed another checkout there, which `python -m vllm...` would import."""
+    other = tmp_path / "other" / "plugin"
+    shutil.copytree(REPO / "plugin", other, ignore=shutil.ignore_patterns("__pycache__"))
+    r = _zsh(f"source {REPO}/scripts/env.sh >/dev/null 2>&1; rehash; PYTHONPATH={other}:$PYTHONPATH "
+             f"PYTHONSAFEPATH=1 {installed_python} {REPO}/scripts/check_plugin.py --installed")
+    assert r.returncode == 1, r.stdout
+    assert f"FAIL vllm_ergo_xpu imports from {other.resolve() / 'vllm_ergo_xpu'}," in r.stdout
+
+
 def test_provenance_of_the_installed_plugin(installed_python):
     """bench.py's record for an installed plugin: the venv's distribution and the source it came from."""
     r = _zsh(f"cd {REPO}/scripts; {installed_python} -c "

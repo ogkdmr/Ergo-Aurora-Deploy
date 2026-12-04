@@ -174,6 +174,8 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    # vLLM runs as `python -m ...`, which puts the working directory, not this script's, first on sys.path.
-    sys.path[0] = os.getcwd()
+    # Look where vLLM will. It starts as `python -m ...`, which puts the working directory first on sys.path,
+    # where Python put this script's directory. In safe-path mode (-P, PYTHONSAFEPATH) it adds neither.
+    if not sys.flags.safe_path and sys.path and Path(sys.path[0]).resolve() == Path(__file__).resolve().parent:
+        sys.path[0] = os.getcwd()
     sys.exit(main())
