@@ -91,6 +91,15 @@ def test_window_metrics_gauges_counters_and_hit_rate():
     assert ab.window_metrics([], 0, 1)["kv_peak"] is None
 
 
+def test_counters_need_two_samples_to_count_an_increase():
+    """A single sample, in the window or on its start, with none before it measures no interval (a short --once level,
+    a long --metrics-interval, failed polls): the counters are unknown, not zero."""
+    for t in (1.0, 0.5):
+        one = ab.window_metrics([(t, sample(0.5, 2, 0, 3, 50, 100, 40, 100, 50))], 0.5, 2.0)
+        assert one["samples"] == 1 and one["kv_peak"] == 0.5   # a gauge's sample still counts
+        assert all(one[k] is None for k in ab.COUNTERS) and one["hit_rate"] is None, one
+
+
 def test_endpoints_combine_into_one_view():
     a = {**dict.fromkeys(("kv_mean", "running_mean", "waiting_mean", "preemptions")), "kv_peak": 0.5,
          "running_peak": 8, "waiting_peak": 1, "hits": 80, "queries": 100, "generated": 10, "prompt": 100,

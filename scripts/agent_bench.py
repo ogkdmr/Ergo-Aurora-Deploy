@@ -705,7 +705,8 @@ class Poller(threading.Thread):
 
 def window_metrics(samples, a, b):
     """Gauges' mean and peak over the samples in [a, b]; counters' increase from the last sample at or before a (or
-    the first in the window) to the last in it; the hit rates from those. None where /metrics lacked a value."""
+    the first in the window) to the last in it, None if that is one sample; the hit rates from those. None where
+    /metrics lacked a value."""
     good = [(t, m) for t, m in samples if m]
     inside = [m for t, m in good if a <= t <= b]
     out = {"samples": len(inside)}
@@ -714,6 +715,8 @@ def window_metrics(samples, a, b):
         out[f"{k}_mean"], out[f"{k}_peak"] = (statistics.fmean(xs), max(xs)) if xs else (None, None)
     start = ([m for t, m in good if t <= a] or inside[:1] or [None])[-1]
     end = inside[-1] if inside else None
+    if start is end:   # a single sample measures no interval: an increase over it is unknown, not 0
+        start = None
     for k in COUNTERS:
         known = start is not None and end is not None and start[k] is not None and end[k] is not None
         out[k] = max(0.0, end[k] - start[k]) if known else None
