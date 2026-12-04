@@ -14,7 +14,8 @@
 # the config's instances (EXPECT=<n> overrides that count).
 # KVCAP=1 adds a KV-capacity probe (KV_LEN, KV_CAP_LEVELS, KV_MAX_TOKENS) on the first endpoint.
 # SWARM=1 runs ExaForge's toy swarm from this node with every endpoint as a BASE_URL, once per
-# harness in SWARM_HARNESSES (default openclaude; also claude_code codex pi hermes):
+# harness in SWARM_HARNESSES (default openclaude; also claude_code, and codex pi hermes, whose
+# adapters need an EXAFORGE checkout with ExaForge PR #25: its main once that merges):
 # SWARM_ITEMS tasks (default 4 per endpoint) at SWARM_K agents at once (default 2 per endpoint).
 # A harness passes when every task ends with an answer and every endpoint served one (given at
 # least as many tasks as endpoints); wrong answers (the task's check failed the model's reply)
