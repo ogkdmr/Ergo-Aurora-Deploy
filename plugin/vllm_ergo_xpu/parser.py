@@ -213,6 +213,10 @@ class ErgoParser(ParserEngine):
         self.model_tokenizer = tokenizer
         self._engine = _ErgoStreamingEngine.for_parser(self.parser_engine_config, tokenizer)
         self._end_of_turn = frozenset({self.vocab[INTERACTION_END], tokenizer.eos_token_id})
+        # A pass without token ids can't tell a control token from text that only looks like one, so it keeps
+        # ERGO_PARSER_RECOVER's rules out: they would drop text, e.g. a "<ctrl2>" the model typed in an argument.
+        self._text_engine = (_ErgoStreamingEngine.for_parser(ergo_config(), tokenizer) if self._recover
+                             else self._engine)
 
     def adjust_initial_state_from_prompt(self, prompt_token_ids: Sequence[int]) -> None:
         """Start in content when the prompt tail closes reasoning (thinking off or a
@@ -318,15 +322,17 @@ class ErgoParser(ParserEngine):
         return delta
 
     def _single_pass_parse(self, text, token_ids, initial_state: ParserState | None = None):
-        """vLLM's single pass; a turn that never left reasoning answers with its reasoning, which is then empty."""
-        self._single_pass = True
+        """vLLM's single pass, with the recovery's rules only if there are token ids; a turn that never left
+        reasoning answers with its reasoning, which is then empty."""
+        engine, self._single_pass = self._engine, True
+        if not token_ids:
+            self._engine = self._text_engine
         try:
             reasoning, content, info = super()._single_pass_parse(text, token_ids, initial_state=initial_state)
+            promote = bool(reasoning) and self._promotes()
         finally:
-            self._single_pass = False
-        if reasoning and self._promotes():
-            return None, reasoning, info
-        return reasoning, content, info
+            self._engine, self._single_pass = engine, False
+        return (None, reasoning, info) if promote else (reasoning, content, info)
 
     def reasoning_and_tool_pass_content(self, model_output: str, request=None,
                                         token_ids: Sequence[int] = ()) -> tuple[str | None, str | None]:

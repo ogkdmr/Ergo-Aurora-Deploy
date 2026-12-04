@@ -301,3 +301,19 @@ def test_the_server_parses_ergo_with_its_own_composition():
     assert alone.tool_parser_cls is None
     assert not issubclass(ParserManager.get_parser(tool_parser_name="ergo", enable_auto_tools=True),
                           ErgoDelegatingParser)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_recovery_keeps_text_that_only_looks_like_a_control_token(ergo, streaming, monkeypatch):
+    """Review of #27. ERGO_PARSER_RECOVER drops control tokens inside a call body, but a "<ctrl2>" the model typed
+    in an argument is text. Streaming kept it; the tool pass, which parses text only, dropped it."""
+    monkeypatch.setenv("ERGO_PARSER_RECOVER", "1")
+    request = _request(tools=WEATHER)
+    ids = ids_of(ergo, "r", 2, 3, '{"name":"get_weather","arguments":{"city":"a <ctrl2> b"}}', 4, 100)
+    parser = _registered_parser(ergo, request)
+    _, _, calls = (_stream(parser, ergo, ids, request, ids_of(ergo, "\nAssistant", 0, 1)) if streaming
+                   else _parse(parser, ergo, ids, request))
+    assert calls == [{"name": "get_weather", "arguments": json.dumps({"city": "a <ctrl2> b"})}]
+    # A parse without token ids keeps it too, rather than guess.
+    _, _, alone = ErgoParser(ergo, request.tools).parse(ergo.decode(ids), request, enable_auto_tools=True)
+    assert [c.arguments for c in alone] == [json.dumps({"city": "a <ctrl2> b"})]
