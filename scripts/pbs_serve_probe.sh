@@ -15,7 +15,8 @@
 # Variants: eager | fp8kv (--kv-cache-dtype fp8) | graphs (XPU decode graphs) |
 #   graphs_long (graphs + one ~22K-token request: the long-context hang repro) | graphs_fp8kv |
 #   graphs_cc (graphs + concurrent 22K requests + Claude Code, request logging on) | eager_conc |
-#   eager_cap / fp8_cap (KV capacity: KV_CAP_LEVELS contexts held resident, KV_MAX_TOKENS each).
+#   eager_cap / fp8_cap (KV capacity: KV_CAP_LEVELS contexts held resident, KV_MAX_TOKENS each) |
+#   installed (serve with a pip-installed plugin from ERGO_VENV, default ~/.venvs/ergo-plugin).
 # Results: logs/serve/<jobid>/<variant>/ (summary.txt at the top level first).
 REPO=${PBS_O_WORKDIR:-${0:A:h:h}}
 cd $REPO
@@ -145,6 +146,7 @@ run_agents() {  # $1 = variant dir
 
 VARIANTS=(${=VARIANTS:-eager})
 for v in $VARIANTS; do
+  unset ERGO_PYTHON   # only the `installed` variant sets it
   case $v in
     eager)        ERGO_GRAPHS=0; EXTRA=(); STEPS="probe kv";;
     fp8kv)        ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;
@@ -154,6 +156,8 @@ for v in $VARIANTS; do
     eager_conc)   ERGO_GRAPHS=0; EXTRA=(); STEPS="kvconc";;          # control for graphs_cc
     eager_cap)    ERGO_GRAPHS=0; EXTRA=(); STEPS="kvcap";;
     fp8_cap)      ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8); STEPS="kvcap";;
+    installed)    ERGO_GRAPHS=0; EXTRA=(); STEPS="probe"   # pip-installed plugin, no PYTHONPATH
+                  export ERGO_PYTHON=${ERGO_VENV:-$HOME/.venvs/ergo-plugin}/bin/python;;
     graphs_fp8kv) ERGO_GRAPHS=1; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;
     *) echo "unknown variant $v" | tee -a $S; continue;;
   esac

@@ -2,7 +2,9 @@
 # Sourced by scripts/node.sh and scripts/serve_ergo.sh (zsh).
 REPO=${REPO:-${0:A:h:h}}
 source $REPO/scripts/env.sh; rehash
-export PYTHONPATH=$REPO/plugin${PYTHONPATH:+:$PYTHONPATH}
+# ERGO_PYTHON=<env>/bin/python uses a pip-installed plugin from that env instead of this
+# checkout (see README "Install the plugin"); then the checkout must not be on PYTHONPATH.
+[[ -z $ERGO_PYTHON ]] && export PYTHONPATH=$REPO/plugin${PYTHONPATH:+:$PYTHONPATH}
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export TORCH_COMPILE_DISABLE=1
 export VLLM_HOST_IP=$(getent hosts $(hostname).hsn.cm.aurora.alcf.anl.gov | awk '{print $1}' | sort | head -n1)
