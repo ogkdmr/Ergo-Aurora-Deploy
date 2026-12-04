@@ -207,8 +207,9 @@ straight to the token IDs above (default system prompt, `enable_thinking=False`,
 tool results in call order), and reasoning / tool-call parsers (`--reasoning-parser ergo --tool-call-parser ergo`).
 `tokenizer_mode` switches to `ergo` automatically for `ErgoForCausalLM`, so `LLM.chat` works without `skip_tokenizer_init`.
 `scripts/run_ergo.py --chat [--no-thinking]` uses it; pass `SamplingParams(skip_special_tokens=False)` so the parser sees the
-CONTROL pieces. Not ported from the upstream PR: xgrammar structural tags (forced `tool_choice`), strict-thinking logits
-processor, structured outputs with this tokenizer. History tool-call arguments given as strings are re-serialized compactly
+CONTROL pieces. The upstream PR's strict-thinking logits processor is ported as a vLLM 0.26 (V1) logits processor, on by
+default (see Serving agents). Not ported: xgrammar structural tags (forced `tool_choice`), structured outputs with this
+tokenizer. History tool-call arguments given as strings are re-serialized compactly
 (as upstream does), where `chat_template.jinja` pastes them verbatim. CPU tests: `tests/chat/`.
 
 ## Install the plugin
@@ -288,6 +289,17 @@ becomes the answer. `ERGO_PARSER_PROMOTE_REASONING=0` keeps every such turn reas
 do. `ERGO_PARSER_RECOVER=1` (off by default) parses a call the model opens while still reasoning, toy-027's
 `<ctrl3>{"name":...,"arguments":<ctrl2>{...}}<ctrl4>`: the `<ctrl3>` ends reasoning and opens the call, and control
 tokens inside a call body are dropped. No output of job 9160006 had that shape (0 of 2,137).
+
+**Strict thinking** (`ERGO_STRICT_THINKING`, on by default, as upstream vLLM serves Ergo) constrains sampling: while a
+request reasons, from the prompt's open `<ctrl1>` until it samples `<ctrl2>`, `<ctrl2>` is the only special token it may
+sample, and not as the block's first token. A turn can then neither end inside reasoning nor open a call there, the two
+malformed shapes of #20, and the promotion and recovery above don't come into play. Thinking off (the prompt ends in
+`<ctrl2>`) masks nothing. It is upstream's `ErgoStrictThinkingLogitsProcessor` (PR #71117), ported to vLLM 0.26's V1
+logits processors (`vllm_ergo_xpu/strict_thinking.py`). The plugin adds it to the model config, so the V1 model runner
+fills in async-scheduled tokens before the processor reads them. Per decode step it costs a check of each reasoning
+request's new tokens and one masked fill of its 104 special ids. It needs no flag; `ERGO_STRICT_THINKING=0` turns it off.
+vLLM 0.26 runs no custom logits processor with speculative decoding or the V2 model runner, so there it is off, with a
+warning. A turn can still be cut by `max_tokens` while reasoning.
 Startup takes about 9.5 min cold and 2.5–4 min warm; `/health` reports readiness.
 
 **Compatibility, verified on a node** (jobs 9158521, 9158615, 9158755; `scripts/probe_api.py`, ExaForge `vllm_probe.py smoke`):

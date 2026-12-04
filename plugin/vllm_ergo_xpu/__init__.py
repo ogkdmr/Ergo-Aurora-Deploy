@@ -45,6 +45,31 @@ def _register_chat() -> None:
             # tokenizer_config.json names ErgoTokenizer, which HF AutoTokenizer can't load.
             if model_config.tokenizer_mode == "auto":
                 model_config.tokenizer_mode = "ergo"
+            # Strict thinking, as upstream serves Ergo (strict_thinking.py). It reads the Ergo tokenizer, and must be
+            # in logits_processors for the V1 runner to fill in async-scheduled output ids before it reads them.
+            from .strict_thinking import FQCN, enabled
+
+            if enabled() and not model_config.skip_tokenizer_init and model_config.tokenizer_mode == "ergo":
+                processors = list(model_config.logits_processors or [])
+                if FQCN not in processors:
+                    model_config.logits_processors = [*processors, FQCN]
+
+        @staticmethod
+        def verify_and_update_config(vllm_config) -> None:
+            # vLLM 0.26 runs custom logits processors on the V1 model runner only, and not with speculative
+            # decoding, which refuses to start with one (the V2 runner would ignore it silently).
+            from .strict_thinking import FQCN
+
+            model_config = vllm_config.model_config
+            processors = list(model_config.logits_processors or [])
+            if FQCN not in processors:
+                return
+            reason = ("speculative decoding" if vllm_config.speculative_config is not None
+                      else "the V2 model runner" if vllm_config.use_v2_model_runner else None)
+            if reason is not None:
+                model_config.logits_processors = [p for p in processors if p != FQCN] or None
+                logger.warning("Ergo strict thinking is off: vLLM 0.26 runs no custom logits processors with %s",
+                               reason)
 
     MODELS_CONFIG_MAP.setdefault("ErgoForCausalLM", ErgoForCausalLMConfig)
 

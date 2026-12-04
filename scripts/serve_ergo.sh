@@ -6,9 +6,13 @@
 # env:   PORT (8000), ERGO_MAX_MODEL_LEN (65536), ERGO_MAX_NUM_SEQS (64),
 #        ERGO_GRAPHS=1 to capture XPU decode graphs (sizes 1..ERGO_MAX_NUM_SEQS),
 #        MODEL (checkpoint dir, from scripts/env.sh),
-#        ERGO_PYTHON=<env>/bin/python to use a pip-installed plugin (no PYTHONPATH)
+#        ERGO_PYTHON=<env>/bin/python to use a pip-installed plugin (no PYTHONPATH),
+#        ERGO_STRICT_THINKING (1): while a request reasons, <ctrl2> is the only special token it may sample,
+#          as upstream vLLM serves Ergo (vllm_ergo_xpu/strict_thinking.py); 0 samples freely
 REPO=${0:A:h:h}
 source $REPO/scripts/node_env.sh
+# The plugin adds the logits processor to every Ergo model config itself; this makes the server's choice explicit.
+export ERGO_STRICT_THINKING=${ERGO_STRICT_THINKING:-1}
 SEQS=${ERGO_MAX_NUM_SEQS:-64}
 if [[ ${ERGO_GRAPHS:-0} == 1 ]]; then
   export VLLM_XPU_ENABLE_XPU_GRAPH=1

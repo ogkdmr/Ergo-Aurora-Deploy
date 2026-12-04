@@ -102,3 +102,19 @@ def test_output_detokenizes_and_parses(llm):
     request = ChatCompletionRequest(model="ergo", messages=[{"role": "user", "content": "x"}])
     reasoning, content, calls = ErgoParser(tok).parse(text, request, model_output_token_ids=out)
     assert (reasoning, content, calls) == ("84*3 = 252, and 252/2 = 126.", "**126**", None)
+
+
+def test_strict_thinking_is_configured_as_upstream_serves_ergo(llm):
+    """The model config lists strict thinking (the other tests' requests went through the real InputProcessor, which
+    validates every request against it), and the model runner can build it from that config."""
+    import types
+
+    import torch
+
+    from vllm_ergo_xpu.strict_thinking import FQCN, ErgoStrictThinkingLogitsProcessor
+
+    assert llm.model_config.logits_processors == [FQCN]
+    proc = ErgoStrictThinkingLogitsProcessor(types.SimpleNamespace(model_config=llm.model_config),
+                                             torch.device("cpu"), False)
+    assert (proc.start_id, proc.end_id) == (8, 9) and 9 not in proc.masked_ids
+    assert {1, 7, 8, 10, 11, 248} <= set(proc.masked_ids)   # <eos>, <ctrl0>, <ctrl1>, <ctrl3>, <ctrl4>, <ctrl100>
