@@ -62,3 +62,29 @@ def test_rope_tables_are_shared_by_layers_with_the_same_settings():
     x = torch.randn(3, 2, 64, generator=torch.Generator().manual_seed(1))
     pos = torch.tensor([0, 5, 2047])
     torch.testing.assert_close(a(pos, x), b(pos, x), rtol=0, atol=0)
+
+
+def test_shared_rope_tables_go_with_their_last_layer():
+    """A model reload with another max_model_len must not keep the old tables (512 MiB per device at 1M)."""
+    import gc
+    key = (64, 1e6, 3072, torch.device("cpu"))
+    a, b = ops.InterleavedRope(64, 1e6, 3072), ops.InterleavedRope(64, 1e6, 3072)
+    a.tables("cpu"), b.tables("cpu")
+    assert key in ops._ROPE_TABLES
+    del a
+    gc.collect()
+    assert key in ops._ROPE_TABLES   # b still uses it
+    del b
+    gc.collect()
+    assert key not in ops._ROPE_TABLES
+
+
+def test_an_indexless_accelerator_device_means_the_current_one(monkeypatch):
+    """torch.device("xpu") must not share an entry with another device's tables, nor miss the indexed one."""
+    from types import SimpleNamespace
+    current = {"i": 1}
+    monkeypatch.setattr(torch, "xpu", SimpleNamespace(current_device=lambda: current["i"]), raising=False)
+    assert ops._resolved("xpu") == torch.device("xpu", 1)
+    current["i"] = 0
+    assert ops._resolved("xpu") == torch.device("xpu", 0)
+    assert ops._resolved("xpu:3") == torch.device("xpu", 3) and ops._resolved("cpu") == torch.device("cpu")
