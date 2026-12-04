@@ -12,8 +12,14 @@
 # smoke` (plus, for Ergo, scripts/probe_api.py and `--expect-reasoning`) -> optional checks below
 # -> shutdown. The job exits 1 if any probe or check fails.
 # KVCAP=1 adds a KV-capacity probe (KV_LEN, KV_CAP_LEVELS, KV_MAX_TOKENS) on the first endpoint.
+# SWARM=1 runs ExaForge's toy swarm from this node with every endpoint as a BASE_URL, once per
+# harness in SWARM_HARNESSES (default openclaude; also claude_code codex pi hermes):
+# SWARM_ITEMS tasks (default 4 per endpoint) at SWARM_K agents at once (default 2 per endpoint).
 # For multi-node instances submit with -l select=<nodes>, e.g. the 2-node Ergo layout:
 #   qsub -l select=2 -v AEGIS_CONFIG=$HOME/wt/aegis-ergo/configs/ergo_2node.yaml,KVCAP=1 ...
+# and for many endpoints, e.g. ExaForge's 16-node config with a swarm over all of them:
+#   qsub -q debug-scaling -l select=16 \
+#     -v "AEGIS_CONFIG=<ExaForge>/configs/aegis_configs/ergo_16.yaml,EXAFORGE=<ExaForge>,SWARM=1" ...
 # SERVED is the served model name (default ergo). For another model, e.g. the gpt-oss
 # regression: -v AEGIS_CONFIG=$HOME/wt/aegis-ergo/configs/gpt_oss_module.yaml,SERVED=openai/gpt-oss-120b
 # Results: logs/aegis/<jobid>/ (summary.txt first).
@@ -94,6 +100,34 @@ if [[ ${KVCAP:-0} == 1 ]]; then   # KV capacity on the first endpoint (issues #7
   echo "exit $rc $(cut -c1-260 $OUT/kv_cap.jsonl 2>/dev/null)" | tee -a $S
   grep -h -E "GPU KV cache size|Maximum concurrency" $OUT/logs/*.out $OUT/logs/*.err 2>/dev/null \
       | sed 's/^.*\] //' | sort -u | head -4 >> $S
+fi
+
+if [[ ${SWARM:-0} == 1 ]]; then   # agents on this node, every endpoint a BASE_URL (ExaForge #19)
+  export PATH=$HOME/.nvm/versions/node/v24.14.1/bin:$HOME/.local/bin:$PATH   # the harness CLIs
+  SWARM_PY=${SWARM_PY:-$HOME/.conda/envs/exaforge-env/bin/python}
+  BUNDLE=$EXAFORGE/examples/toy_echo
+  NITEMS=${SWARM_ITEMS:-$((NEP * 4))}
+  K=${SWARM_K:-$((NEP * 2))}
+  # The toy bundle's words, repeated with fresh ids, so every endpoint gets several tasks.
+  $PY -c '
+import json, sys
+words = [json.loads(l)["word"] for l in open(sys.argv[1]) if l.strip()]
+for i in range(int(sys.argv[2])):
+    print(json.dumps({"id": f"toy-{i + 1:03d}", "word": words[i % len(words)]}))
+' $BUNDLE/items.jsonl $NITEMS > $OUT/swarm_items.jsonl
+  for h in ${(s:,:)${SWARM_HARNESSES:-openclaude}// /,}; do
+    step "toy swarm $h: $NITEMS tasks, $K at once, over $NEP endpoint(s)"
+    bin=()
+    [[ $h == hermes ]] && bin=(--harness-bin ${HERMES_BIN:-$HOME/.venvs/hermes-agent/bin/hermes})
+    PYTHONPATH=$EXAFORGE/src timeout ${SWARM_TIMEOUT:-900} $SWARM_PY -m exaforge swarm run \
+        --bundle $BUNDLE --items $OUT/swarm_items.jsonl --endpoints $OUT/endpoints.txt \
+        --model $SERVED --harness $h $bin -k $K --out $OUT/swarm_$h > $OUT/swarm_$h.log 2>&1
+    rc=$?
+    ok=$(cat $OUT/swarm_$h/results.jsonl 2>/dev/null | wc -l)
+    bad=$(cat $OUT/swarm_$h/quarantine.jsonl 2>/dev/null | wc -l)
+    verdict=PASS; (( rc != 0 || ok < NITEMS )) && { verdict=FAIL; fails=$((fails + 1)); }   # 0 results fail
+    echo "toy swarm $h $verdict exit=$rc ok=$ok/$NITEMS quarantined=$bad" | tee -a $S
+  done
 fi
 
 step "shutdown"
