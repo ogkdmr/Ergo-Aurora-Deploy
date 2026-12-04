@@ -169,3 +169,19 @@ plugin, kernels and serving recipe.
   - **Checks:** all 12 probe checks and ExaForge smoke pass.
   - **Trade-off:** on one node the first launch is slower in total (963 s), but restarts and multi-node launches benefit (#9).
 - **Next:** ExaForge integration job (Ergo preset + toy swarm, job 9158967), Aegis gpt-oss regression, faster staging.
+
+## 2026-12-04: pip package and CPU tests in CI (#14, #10; branch `pip-package`)
+- **Package.** `pyproject.toml` builds `vllm-ergo-xpu` 0.2.0 from `plugin/`, with the `vllm.general_plugins` entry point and no dependencies (vLLM, torch and triton-xpu come from the frameworks module). The version lives in `vllm_ergo_xpu.__version__`. `register()` logs it next to vLLM's version and warns, without failing, when vLLM is outside `==0.26.*`. `bench.py` JSON records both versions.
+- **Verified on a login node** in a throwaway `--system-site-packages` venv over the frameworks python, with `PYTHONPATH` unset and `PYTHONNOUSERSITE=1`:
+  - `pip install --no-deps --no-build-isolation .` installs the 9 modules and the entry point, and nothing else;
+  - vLLM's own `load_general_plugins()` registers ErgoForCausalLM, the `ergo` tokenizer, renderer and both parsers, and `ModelConfig` resolves the real config.json to ErgoForCausalLM with `tokenizer_mode` `ergo`;
+  - the full test suite passes against the installed package;
+  - with `PYTHONPATH=plugin` added, vLLM still sees one `ergo_xpu` entry point (the checkout's), and a second `register()` changes nothing.
+- **Learned:**
+  - The hand-written dist-info is still needed. Without it a `PYTHONPATH=plugin` checkout imports fine, but vLLM finds no entry point and serves without Ergo. Kept, renamed to 0.2.0, and tied to `pyproject.toml` by a test.
+  - **In a `--system-site-packages` venv, `vllm` on `PATH` never loads the plugin:** it is the module's script, with the module's python in its shebang. `<venv>/bin/python -m vllm.entrypoints.cli.main serve` does load it. On the login node only the latter logged `vllm-ergo-xpu 0.2.0 registered`, before both stopped at "Failed to infer device type". Aegis's `frameworks_module` mode runs the module's `vllm`, so it keeps `PYTHONPATH` (ideally on a `pip install --target` snapshot). Its conda-pack mode should get the plugin installed into the pack.
+  - pip run with `PYTHONPATH=plugin` set takes the checkout for the installed copy ("Not uninstalling ... outside environment") and leaves the old version in place.
+  - Importing vLLM runs `dictConfig`, which resets the handlers of existing loggers under `vllm.`. That is harmless for the plugin, which vLLM always imports after itself, but a test attaching a handler must import vLLM first.
+- **CI** (`.github/workflows/ci.yml`): ruff 0.11.6, plus the CPU tests on CPU torch 2.13.0 and transformers 5.14.1 against the installed package, with `ERGO_TRITON=0`. Tests that need vLLM, triton, an XPU or the checkpoint skip with a reason. A local replay of both jobs in fresh venvs: lint clean, 27 passed, 6 skipped.
+- **Tests:** 30 new CPU tests: residual coefficients against float64 (including the stable branch), RoPE against a literal GPT-J rotation, ErgoConfig through AutoConfig and its layer layout, the probe checks, packaging and the version guard. Login node: 96 passed, 29 skipped (was 66 / 29).
+- **Next:** node-validate `vllm serve` from an env with the package installed and no `PYTHONPATH`. Then move Aegis's Ergo config to the installed package; ExaForge's config tests assert that `PYTHONPATH` ends in `/plugin`, so they change with it.
