@@ -311,13 +311,13 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
 - **Design choices:**
   - *Distinct prefixes and a `cache_salt` per session*, with a nonce per run. No session reads another's KV, and neither a rerun nor the next level hits an earlier one's cache. Real sessions of one harness do share a system prompt (`--shared-system` gives that); distinct is the worst case for capacity.
   - *Reasoning stays in the history,* since vLLM's `/v1/messages` maps Claude Code's thinking blocks to `reasoning`. Each prompt then extends the last one through the previous reply, so a turn can hit the cache end to end. `--history-reasoning drop` models the chat-completions harnesses that drop it.
-  - *Thinking on, `max_tokens` 256 + 1024:* the reply keeps its 256 tokens. Turns cut inside reasoning are counted as `starved`.
+  - *Thinking on, `max_tokens` 256 + 1024:* room for a 256-token reply after up to 1024 of reasoning. Nothing reserves the reply's share, so turns that spend it all on reasoning are counted as `starved`.
   - *Tokens counted by the stream's continuous usage stats.* A busy server merges deltas (#20), so counting chunks would be wrong. Decode tok/s is (completion − tokens in the first text chunk) / (last chunk − TTFT); the reasoning/reply split comes from the same running count.
   - *Eviction from cached tokens, not KV usage.* vLLM's `kv_cache_usage_perc` counts only running requests' blocks (`BlockPool.get_usage`): an idle session's cached prefix sits in the free queue until evicted, so usage never shows that pressure.
     - **lost** counts turns whose `cached_tokens` fell below half the session's previous prompt.
-    - The `/metrics` hit rate (`prefix_cache_hits_total / queries_total`) covers new requests only, so it measures exactly that.
+    - The `/metrics` hit rate is `prompt_tokens_cached_total / prompt_tokens_total`, counted once per request at its first output. The lookup counters, `prefix_cache_hits/queries_total`, count a request again at every step it waits for KV space: the scheduler looks the head waiting request up, then breaks when `allocate_slots` finds no room. Near the knee their ratio is skewed, so it stays in the JSON as `lookup_hit_rate`.
     - This matters for ExaForge #22, whose live signal pauses admission on usage and preemptions: idle-session eviction triggers neither.
-  - *Hard budget per level:* a 60 s warmup with staggered starts; no new turn in the last 120 s; at 540 s, requests in flight are cut by shutting their sockets, so vLLM aborts them. `http.client` drops `conn.sock` once a response will close the connection, so the level keeps its own reference (found by the cut test).
+  - *Steady load, hard budget:* turns keep starting until 540 s. Those that start in the 60 s warmup (staggered starts) or the last 120 s (`--grace`) keep the load but are not measured. At the budget, requests in flight are cut by shutting their sockets, so vLLM aborts them; `http.client` drops `conn.sock` once a response will close the connection, so the level keeps its own reference (found by the cut test). A measured turn that gets cut is censored: its TTFT and decode speed so far count, its length does not.
   - *Prompt sizes:* the generators' characters per token were measured with Ergo's tokenizer, per kind of text: code 2.73, pytest logs 4.30, tools JSON 4.61. The first prompt lands within 2% of its target, and each tool's output within 6% (checked by a real-tokenizer test).
 - **Server flags for the 1-node variants:** `--enable-prompt-tokens-details` (per-turn cached tokens) and `--enable-per-request-metrics` (queue and prefill times), both in vLLM 0.26. They add response fields and change no scheduling. Aegis's 2-node config lacks them, so there the `/metrics` hit rate stands in, and **lost** and queue time read `-`.
 - **Jobs:**
@@ -333,8 +333,16 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
   - So sessions are busy most of the time: the swarm is decode-bound unless its tools run long, and above S = 64 (`max_num_seqs`) turns queue.
   - In 9 min contexts reach ~20–40K, so the default levels sit below one node's BF16 knee (~1.27M tokens); S = 64 at ~20K mean context is the closest.
   - `AGENT_LEVELS="16 32",AGENT_BUDGET=1200,AGENT_ARGS="--tool-tokens 6000"` brackets the knee in one job. At 16 sessions, ~45 s turns and 6.4K tokens per turn, contexts reach the 131072 cap (then restart), averaging ~65K, ~1.0M resident. At 32, ~60 s turns average ~55K, ~1.8M.
-- **Tests:** 32 new.
-  - 30 in `tests/test_agent_bench.py`, against a fake streaming vLLM with a prefix cache per salt: growth turn by turn, distinct prefixes, stickiness, the metrics math, the cut and the drain, errors, exit codes, and sizes under the real tokenizer.
+- **An independent review** (a fresh agent with only the code) found real bugs, all fixed:
+  - *Censoring.* Before, no turn started in the last 120 s and a measured turn had to finish by the budget. So the load fell just as the slowest turns finished, and long turns that started late were dropped: a 1280-token turn at ~4.8 tok/s takes ~267 s. Hence the steady load above.
+  - *Lost tokens.* Aggregate tok/s dropped everything streamed by turns that were later cut. A cut now keeps its partial reply, and the table shows the server's own count next to the client's.
+  - *The lookup hit rate,* as above.
+  - *A repeated S* in `--levels` reused the first level's sessions and salts. Levels now have keys ("16", "16#2").
+  - *The run clock.* Level rows had no time on it, and the JIT warmup was not recorded; both now are.
+  - *Crashed slots.* An unexpected exception killed a slot silently. Now it is an "internal" error row.
+  - *The zsh count.* `${#${(s:,:)levels}}` gave a single level's string length, which loosened the hang guard; it is now an array.
+- **Tests:** 36 new.
+  - 34 in `tests/test_agent_bench.py`, against a fake streaming vLLM with a prefix cache per salt: growth turn by turn, distinct prefixes, stickiness, the metrics math, the cut, censoring and phases, repeated levels, errors, exit codes, and sizes under the real tokenizer.
   - 2 job tests: both variants end to end, and a failing bench.
-  - CPU suite: 157 passed, 15 skipped (126 and 14 before).
+  - CPU suite, as CI runs it: 161 passed, 15 skipped (126 and 14 before). Under the frameworks python all 34 agent-bench tests pass, the real-tokenizer one included.
 - **Next:** the 1-node BF16 and FP8 runs and the 2-node run. Then the table of agents per endpoint by context length (#15's acceptance), the 1-node vs 2-node decision (#16), and the admission limits for ExaForge #22.
