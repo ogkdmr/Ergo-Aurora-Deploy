@@ -44,10 +44,8 @@ def plugin_less_python(tmp_path_factory):
     return str(_venv(tmp_path_factory.mktemp("plugin-less") / "venv"))
 
 
-@pytest.fixture(scope="module")
-def installed_python(tmp_path_factory):
+def _install(tmp):
     """A venv with the plugin pip-installed, built from a copy of the source (keeps build/ out of the repo)."""
-    tmp = tmp_path_factory.mktemp("installed")
     src = tmp / "src"
     shutil.copytree(REPO / "plugin" / "vllm_ergo_xpu", src / "plugin" / "vllm_ergo_xpu",
                     ignore=shutil.ignore_patterns("__pycache__"))
@@ -57,7 +55,12 @@ def installed_python(tmp_path_factory):
     r = _zsh(f"source {REPO}/scripts/env.sh >/dev/null 2>&1; rehash; "
              f"python -m pip --python {python} install -q --no-deps --no-build-isolation {src}")
     assert r.returncode == 0, r.stderr
-    return str(python)
+    return python
+
+
+@pytest.fixture(scope="module")
+def installed_python(tmp_path_factory):
+    return str(_install(tmp_path_factory.mktemp("installed")))
 
 
 def test_installed_mode_drops_only_this_checkouts_plugin_dir(tmp_path):
@@ -132,6 +135,17 @@ def test_check_sees_a_pythonpath_checkout_in_safe_path_mode(installed_python, tm
              f"PYTHONSAFEPATH=1 {installed_python} {REPO}/scripts/check_plugin.py --installed")
     assert r.returncode == 1, r.stdout
     assert f"FAIL vllm_ergo_xpu imports from {other.resolve() / 'vllm_ergo_xpu'}," in r.stdout
+
+
+def test_cpu_provenance_test_passes_for_an_install_without_direct_url(tmp_path):
+    """Copilot: the CPU provenance test assumed pip's direct_url.json with a file:// source, which an
+    index install lacks and a VCS install records as https://. Run it against such an install."""
+    python = _install(tmp_path)
+    next((tmp_path / "venv" / "lib").glob("python3*/site-packages/vllm_ergo_xpu-*.dist-info/direct_url.json")).unlink()
+    test = f"{REPO}/tests/test_check_plugin.py::test_provenance_names_the_code_this_python_imports"
+    r = _zsh(f"source {REPO}/scripts/env.sh >/dev/null 2>&1; rehash; {python} -m pytest -q -p no:cacheprovider {test}",
+             cwd=tmp_path)
+    assert r.returncode == 0, r.stdout + r.stderr
 
 
 def test_provenance_of_the_installed_plugin(installed_python):

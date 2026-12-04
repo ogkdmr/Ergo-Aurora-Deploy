@@ -155,9 +155,9 @@ def test_provenance_names_the_code_this_python_imports():
         assert info["distribution"] is None
         assert info["revision"] == subprocess.check_output(
             ["git", "-C", str(repo), "describe", "--always", "--dirty"], text=True).strip()
-    else:  # installed (CI): the distribution whose RECORD lists the imported code
+    else:  # installed (CI): the distribution whose RECORD lists the imported code. Its source is whatever
+        # pip recorded: file:// for a local directory, https:// for a VCS install, nothing from an index.
         assert info["distribution"] == str(init.parent.parent)
-        assert (info["source"] or "").startswith("file://")
 
 
 def test_provenance_reads_the_commit_pip_recorded_for_a_git_install(tmp_path):
