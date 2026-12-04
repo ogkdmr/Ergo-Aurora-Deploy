@@ -19,11 +19,11 @@ pytestmark = pytest.mark.skipif(not Path("/etc/zsh.zshrc.local").exists(),
 PLUGIN_VARS = ("ERGO_PYTHON", "PYTHONPATH", "VLLM_PLUGINS")
 
 
-def _zsh(script, timeout=300, **env):
+def _zsh(script, timeout=300, cwd=REPO, **env):
     full = {k: v for k, v in os.environ.items() if k not in PLUGIN_VARS}
     full.update(PYTHONNOUSERSITE="1", **env)
     return subprocess.run(["zsh", "-c", script], capture_output=True, text=True, env=full,
-                          cwd=REPO, timeout=timeout)
+                          cwd=cwd, timeout=timeout)
 
 
 def _pythonpath_after_node_env(**env):
@@ -83,6 +83,14 @@ def test_node_sh_runs_ergo_python_when_set(plugin_less_python, tmp_path):
     assert (tmp_path / "log").read_text().splitlines() == [plugin_less_python, "### EXIT 0"]
     _zsh(script)
     assert "/frameworks/" in (tmp_path / "log").read_text()
+
+
+def test_node_sh_drops_a_relative_pythonpath_entry_to_the_checkout(plugin_less_python, tmp_path):
+    """Copilot: run from another directory with PYTHONPATH=plugin, node.sh filtered the entry as <cwd>/plugin
+    but then ran python in the repo, where it means the checkout. The log path stays the caller's."""
+    _zsh(f"{REPO}/scripts/node.sh log -c 'import importlib.util; print(importlib.util.find_spec(\"vllm_ergo_xpu\"))'",
+         cwd=tmp_path, ERGO_PYTHON=plugin_less_python, PYTHONPATH="plugin")
+    assert (tmp_path / "log").read_text().splitlines() == ["None", "### EXIT 0"]
 
 
 def _serve(python, **env):
