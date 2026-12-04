@@ -306,6 +306,10 @@ Prefix-cache hit rate was 97% with 0 preemptions. **KV capacity** (`scripts/kv_p
 **41** with FP8 KV (≈20 at 128K). The effective cost is ≈110 KiB/token in BF16, a bit under twice the theoretical
 64 KiB (16 global layers), so the hybrid allocator frees most, but not all, sliding-window blocks (#7). FP8 KV passed
 every probe check; its quality beyond that is untested (#6, #17).
+**Two-node endpoints (#16):** one Ergo endpoint over 2 nodes (TP=4 × PP=6, 24 tiles, launched by Aegis's
+`configs/ergo_2node.yaml`, job 9159396) holds the same 16 × 60K contexts in **8.9%** of its pool. That's about 179 such contexts
+per endpoint, ≈90 per node, **≈4.3× the long-context density of a 1-node endpoint**; vLLM reports 67.9 concurrent 128K requests.
+All probes pass, and it was ready 100 s after staging. For long-horizon agents, prefer 2-node endpoints.
 Prefill runs at about 3.3K tokens/s, so re-prefilling an evicted 60K context costs about 18 s.
 
 **Validate a deployment unattended:**
