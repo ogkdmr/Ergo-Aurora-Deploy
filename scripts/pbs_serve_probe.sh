@@ -316,7 +316,7 @@ for v in $VARIANTS; do
     nanhunt_triton|nanhunt_torch)   # where NaNs enter (#20): every stage checked (plugin/vllm_ergo_xpu/nan_check.py)
                   ERGO_GRAPHS=0; EXTRA=(); STEPS="nanhunt"
                   VENV=($QLEN ERGO_NAN_CHECK=1 ERGO_NAN_REPLAY=${NANHUNT_REPLAY:-1} ERGO_NAN_DUMP=$OUT/$v/nan_dump)
-                  [[ $v == nanhunt_torch ]] && VENV+=(ERGO_TRITON=0);;
+                  [[ $v == nanhunt_torch ]] && VENV+=(ERGO_TRITON=0) || VENV+=(ERGO_TRITON=1);;   # never the shell's
     *) fail "unknown variant $v"; continue;;
   esac
   export ERGO_GRAPHS

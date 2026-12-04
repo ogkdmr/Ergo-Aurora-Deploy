@@ -397,7 +397,7 @@ def test_nanhunt_serves_triton_then_torch_with_the_checks_on_and_counts_nan_resp
     job.script(job.repo / "scripts" / "kv_probe.py", "import sys\nsys.exit(0)\n")
     r = job.run(VARIANTS="nanhunt eager", **NANHUNT)
     assert r.returncode == 0, r.summary   # NaN responses are findings, not a failed job
-    assert job.starts.read_text().splitlines() == ["args=[] len=131072 triton=unset nan=1",
+    assert job.starts.read_text().splitlines() == ["args=[] len=131072 triton=1 nan=1",
                                                    "args=[] len=131072 triton=0 nan=1",
                                                    "args=[] len=unset triton=unset nan=unset"]
     s, out = r.summary, job.repo / "logs" / "serve" / "1"
@@ -413,6 +413,15 @@ def test_nanhunt_serves_triton_then_torch_with_the_checks_on_and_counts_nan_resp
         assert len((out / v / "nan.jsonl").read_text().splitlines()) == 50   # meta, 48 requests, summary
     assert s.index("[nanhunt_torch] nan probe") < s.index("[eager] probe_api")
     assert "JOB DONE" in s and "FAIL" not in s
+
+
+def test_nanhunt_triton_turns_triton_on_whatever_the_submitting_shell_set(job):
+    """Copilot (PR #25): nanhunt_triton inherited ERGO_TRITON=0 from the submitting shell, and then both variants ran
+    the torch path. It sets ERGO_TRITON=1 itself."""
+    job.fake_ergo()
+    r = job.run(VARIANTS="nanhunt_triton", ERGO_TRITON="0", **NANHUNT)
+    assert r.returncode == 0, r.summary
+    assert job.starts.read_text().splitlines() == ["args=[] len=131072 triton=1 nan=1"]
 
 
 def test_nanhunt_probe_time_fits_the_job_budget(job):
