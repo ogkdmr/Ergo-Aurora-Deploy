@@ -457,6 +457,20 @@ def test_turns_that_lost_their_prefix_and_queue_times_are_counted(fake, tmp_path
                                "generation_time_ms": None} for t in rows["turn"])
 
 
+def test_turns_cut_before_their_cache_hit_and_queue_time_came_are_counted_apart(fake, tmp_path):
+    """A later turn cut at the budget never reports its cached tokens nor its queue time. Left out silently, the
+    slowest turns would let "lost" and the queue times look healthy: they are counted beside them, and "lost" is
+    printed as the lower bound it then is."""
+    srv = fake(stall={3}, metrics={"queue_time_ms": 100.0})   # the third turn is still queued at the budget
+    r, rows = bench(tmp_path, [srv], "--levels", "1", "--turns", "3", "--once", "--budget", "2.5")
+    assert r.returncode == 0, r.stdout + r.stderr
+    level = rows["level"][0]
+    assert (level["turns_ok"], level["cut"], level["prefix_lost"], level["prefix_lost_censored"]) == (2, 1, 0, 1)
+    assert level["queue_s"]["n"] == 2 and level["queue_s"]["censored"] == 1
+    lines = r.stdout.splitlines()
+    assert lines[lines.index(ab.HEADER) + 1].split()[15] == "≥0"   # lost
+
+
 def test_bodies_are_streamed_agent_requests_with_thinking_on_by_default(fake, tmp_path):
     srv = fake()
     r, _ = bench(tmp_path, [srv], "--levels", "1", "--turns", "1", "--once", "--budget", "30")
@@ -702,7 +716,7 @@ def test_a_level_line_keeps_its_columns_without_metrics():
             "aborted": False,
             "ttft": {"p50": 1.2, "p90": 3.4, "p99": 9.9, "lower_bound": ["p99"]}, "decode": {"p50": 4.8, "p10": 3.9},
             "prompt": {"mean": 21000, "p100": 41000}, "reasoning_mean": 310, "reply_mean": 80,
-            "tool_call_share": 0.9, "starved": 2, "preemptions_level": 0, "prefix_lost": 1,
+            "tool_call_share": 0.9, "starved": 2, "preemptions_level": 0, "prefix_lost": 1, "prefix_lost_censored": 2,
             "queue_s": {"p90": 0.42},
             "metrics": {"hit_rate": 0.97, "kv_peak": 0.62, "running_mean": 57.1, "running_peak": 64,
                         "waiting_peak": 3}}

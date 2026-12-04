@@ -47,7 +47,9 @@ queue and prefill times when it sends them (--enable-per-request-metrics), and e
 Per level (kind "level", and a table): measured turns, censored ones and errors; aggregate tok/s, the tokens
 generated from the end of the warmup to the budget per second (and the server's own count); TTFT and decode
 percentiles, also by turn and by context length; reasoning vs reply tokens; "lost", the turns whose cached tokens
-fell below half the session's previous prompt (its KV was evicted while it idled); and from /metrics, polled every
+fell below half the session's previous prompt (its KV was evicted while it idled), with the later turns cut before
+their cached tokens came (prefix_lost_censored; then "lost" is a lower bound, "≥" in the table), and the server's
+queue times with the cut turns that never reported theirs (queue_s.censored); and from /metrics, polled every
 --metrics-interval s (kind "metrics"): KV-cache usage and running and waiting requests (mean and peak), preemptions,
 and the prefix-cache hit rate, prompt_tokens_cached_total over prompt_tokens_total (counted once per request; the
 prefix_cache_hits/queries counters count a request again at every step it waits for KV space, so their ratio, kept
@@ -1065,7 +1067,9 @@ def summarize(lv, pollers, t_run):
             "bad_tool_calls": sum(r["bad_tool_calls"] for r in done),
             "turn_hit_rate": (sum(r["cached_tokens"] for r in cached) / sum(r["prompt_tokens"] for r in cached)
                               if cached else None),
-            "prefix_lost": len(lost) if cached else None, "queue_s": dist(queue),
+            # the cut turns' cache hits and queue times never came: counted, so that their absence shows
+            "prefix_lost": len(lost) if cached else None, "prefix_lost_censored": sum(r["turn"] > 1 for r in censored),
+            "queue_s": {**dist(queue), "censored": len(censored)},
             "metrics": m, "metrics_per_endpoint": mets if len(mets) > 1 else None,
             "preemptions_level": combine([window_metrics(p.samples, lv.t0, lv.t0 + lv.wall) for p in pollers])[
                 "preemptions"],
@@ -1096,6 +1100,7 @@ def level_line(s):
     m, t, d = s["metrics"], s["ttft"], s["decode"]
     run = f"{fmt(m['running_mean'], '.1f')}/{fmt(m['running_peak'], '.0f')}"
     think = f"{fmt(s['reasoning_mean'], '.0f')}/{fmt(s['reply_mean'], '.0f')}"
+    lost = fmt(s["prefix_lost"], "5.0f", mark="≥" if s["prefix_lost_censored"] else "")   # later turns were cut
 
     def ttft(q, spec):   # ≥: a lower bound, which the turns cut before their first token could raise
         return fmt(t[q], spec, mark="≥" if q in t["lower_bound"] else "")
@@ -1103,7 +1108,7 @@ def level_line(s):
             f"{fmt(s['agg_tok_s_server'], '6.1f')} {ttft('p50', '9.2f')} {ttft('p90', '6.2f')} "
             f"{ttft('p99', '6.2f')} {fmt(s['queue_s']['p90'], '10.2f')} {fmt(d['p50'], '8.2f')} "
             f"{fmt(d['p10'], '5.2f')} {kilo(s['prompt']['mean']):>9} {kilo(s['prompt']['p100']):>6} "
-            f"{fmt(m['hit_rate'], '6.1f', 100)} {fmt(s['prefix_lost'], '5.0f')} {fmt(m['kv_peak'], '7.1f', 100)} "
+            f"{fmt(m['hit_rate'], '6.1f', 100)} {lost} {fmt(m['kv_peak'], '7.1f', 100)} "
             f"{run:>12} {fmt(m['waiting_peak'], '9.0f')} {fmt(s['preemptions_level'], '8.0f')} {think:>12} "
             f"{fmt(s['tool_call_share'], '6.0f', 100)} {s['starved']:>8}" + ("  ABORTED" if s["aborted"] else ""))
 
