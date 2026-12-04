@@ -17,8 +17,9 @@ import functools
 import json
 from collections.abc import Sequence
 
+from vllm.entrypoints.openai.engine.protocol import DeltaMessage
 from vllm.parser.engine.adapters import ParserEngineReasoningAdapter, ParserEngineToolAdapter
-from vllm.parser.engine.events import EventType
+from vllm.parser.engine.events import EventType, SemanticEvent
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserState, Transition
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
@@ -33,6 +34,17 @@ def _ergo_arg_converter(raw_call: str, partial: bool) -> str:
         return ""
     args = json.loads(raw_call).get("arguments")
     return "{}" if args is None else json.dumps(args, ensure_ascii=False)
+
+
+def _joined(first: DeltaMessage | None, second: DeltaMessage | None) -> DeltaMessage | None:
+    """One delta holding `first` then `second`. Only non-empty fields are set, as vLLM builds deltas: the server
+    dumps them with exclude_unset."""
+    if first is None or second is None:
+        return first or second
+    fields = {"content": (first.content or "") + (second.content or ""),
+              "reasoning": (first.reasoning or "") + (second.reasoning or ""),
+              "tool_calls": (first.tool_calls or []) + (second.tool_calls or [])}
+    return DeltaMessage(**{name: value for name, value in fields.items() if value})
 
 
 def _drop(state: ParserState) -> Transition:
@@ -71,22 +83,34 @@ def ergo_config() -> ParserEngineConfig:
 
 
 class _ErgoStreamingEngine(StreamingParserEngine):
-    """vLLM's engine, except that `skip_tool_parsing` does not apply while reasoning.
+    """vLLM's engine, plus the hand-off of the server's streaming reasoning pass.
 
-    The reasoning adapter parses with skip_tool_parsing on, so that tool markup in content reaches the tool adapter
-    as text. vLLM's engine also keeps it, and the tokens it would drop, as text in reasoning: `<ctrl3>`, `<ctrl4>`,
-    and `<ctrl100>` (flushed at the end of a turn that never closed reasoning) ended up in `reasoning` (#20). In
-    reasoning nothing is handed on, so the grammar applies as in ErgoParser alone: they are dropped.
+    With `hand_off` set, the engine parses with the whole grammar while reasoning, and once reasoning has ended it
+    passes the rest of the delta through as raw text. The DelegatingParser gives that text, with the delta's token
+    ids from the same point (`ErgoParser.extract_content_ids`), to the tool adapter, which parses the rest of the
+    turn. vLLM's reasoning pass instead parsed on in skip_tool_parsing mode. That mode keeps tool markup and dropped
+    tokens as text, in reasoning too, where they leaked. It also consumes a `<ctrl1>` that reopens reasoning in the
+    same merged delta, after which the text handed on no longer matched its ids and the rest of the stream was
+    misplaced (#20).
     """
 
-    def _on_terminal(self, terminal: str, value: str):
-        if not (self.skip_tool_parsing and self.state is ParserState.REASONING):
-            return super()._on_terminal(terminal, value)
-        self.skip_tool_parsing = False
-        try:
-            return super()._on_terminal(terminal, value)
-        finally:
-            self.skip_tool_parsing = True
+    hand_off = False
+
+    def reset(self, initial_state: ParserState | None = None) -> None:
+        super().reset(initial_state=initial_state)
+        self.hand_off = False
+
+    def _process_scanner_items(self, items):
+        if not self.hand_off:
+            return super()._process_scanner_items(items)
+        events: list[SemanticEvent] = []
+        for i, item in enumerate(items):
+            if self.state is not ParserState.REASONING:   # the rest is the tool adapter's
+                if text := "".join(rest.text for rest in items[i:]):
+                    events.append(SemanticEvent(EventType.TEXT_CHUNK, value=text, tool_index=self.tool_index))
+                break
+            events.extend(super()._process_scanner_items([item]))
+        return events
 
 
 class ErgoParser(ParserEngine):
@@ -125,6 +149,47 @@ class ErgoParser(ParserEngine):
         if state == ParserState.CONTENT:
             self._reasoning_ended = True
 
+    def extract_reasoning_streaming(self, previous_text, current_text, delta_text, previous_token_ids,
+                                    current_token_ids, delta_token_ids):
+        """The streaming reasoning pass of the server's DelegatingParser: reasoning, then the raw rest of the delta in
+        which it ends, for the tool pass (see _ErgoStreamingEngine)."""
+        self.initialize_streaming()
+        self._engine.hand_off = True
+        return super().extract_reasoning_streaming(previous_text, current_text, delta_text, previous_token_ids,
+                                                   current_token_ids, delta_token_ids)
+
+    def extract_content_ids(self, input_ids: list[int]) -> list[int]:
+        """The ids after the first `<ctrl2>`, where the streaming reasoning pass hands the turn on. vLLM's default
+        takes them after the last one, which drops whatever a `<ctrl1>` reopened in between."""
+        end = self._reasoning_end_token_id
+        for i, token_id in enumerate(input_ids):
+            if token_id == end:
+                return input_ids[i + 1:]
+        return input_ids
+
+    _TOOL_EVENTS = frozenset({EventType.TOOL_CALL_START, EventType.TOOL_NAME, EventType.ARG_VALUE_CHUNK,
+                              EventType.TOOL_CALL_END})
+
+    def _events_to_delta(self, events, finished: bool = False) -> DeltaMessage | None:
+        """vLLM's conversion, with the text after a call kept in order and kept at all.
+
+        vLLM holds back text that follows a call in the same delta, to send it after the call. When it sends it in
+        that same delta (the call gave no tool-call delta), it puts it before the delta's earlier text; main fixed
+        that (carried_deferred / deferred_now). It also never sends it once the last delta is done, so it was lost
+        from a merged final delta and from every non-streaming parse (#20). Here the text before the delta's first
+        call goes through on its own, and whatever is still held back when the turn ends is sent.
+        """
+        first_call = next((i for i, e in enumerate(events) if e.type in self._TOOL_EVENTS), 0)
+        if first_call and not self._suppress_tool_calls:
+            delta = _joined(super()._events_to_delta(events[:first_call], finished=finished),
+                            super()._events_to_delta(events[first_call:], finished=finished))
+        else:
+            delta = super()._events_to_delta(events, finished=finished)
+        if finished and self._deferred_content:
+            delta = _joined(delta, DeltaMessage(content=self._deferred_content))
+            self._deferred_content = ""
+        return delta
+
     def reasoning_and_tool_pass_content(self, model_output: str) -> tuple[str | None, str | None]:
         """The non-streaming reasoning pass of the server's DelegatingParser: this grammar's reasoning, and the
         content for the tool pass, which is the content followed by each call as `<ctrl3>{body}<ctrl4>`.
@@ -144,14 +209,60 @@ class ErgoParser(ParserEngine):
 # Registered as `ergo` reasoning and tool parsers by `register()`. No xgrammar structural tag
 # (`structural_tag_model`) is set: forced tool calls via the native format are not ported.
 class ErgoParserReasoningAdapter(ParserEngineReasoningAdapter):
+    """vLLM's adapter, without skip_tool_parsing: non-streaming it hands the tool pass only the calls the whole grammar
+    found, streaming the raw rest of the turn (see ErgoParser)."""
+
     _parser_engine_cls = ErgoParser
 
     def extract_reasoning(self, model_output, request):
         return self._parser_engine.reasoning_and_tool_pass_content(model_output)
 
+    def extract_reasoning_streaming(self, previous_text, current_text, delta_text, previous_token_ids,
+                                    current_token_ids, delta_token_ids):
+        return self._parser_engine.extract_reasoning_streaming(previous_text, current_text, delta_text,
+                                                               previous_token_ids, current_token_ids, delta_token_ids)
+
+    def finish_streaming(self) -> DeltaMessage | None:
+        return self._parser_engine.finish_streaming()
+
 
 class ErgoParserToolAdapter(ParserEngineToolAdapter):
+    """vLLM's adapter, except for the reasoning of its first delta, which goes out with its next one.
+
+    In the delta where reasoning ends, vLLM's DelegatingParser keeps one pass's reasoning only: the reasoning pass's,
+    unless this pass has some too (a `<ctrl1>` after the `<ctrl2>` in the same merged delta), which then replaces it
+    and the reasoning pass's text is lost. This pass's own reasoning can wait a delta; at the end of the stream,
+    finish_streaming sends it.
+    """
+
     _parser_engine_cls = ErgoParser
+
+    def __init__(self, tokenizer, tools=None, **kwargs) -> None:
+        super().__init__(tokenizer, tools, **kwargs)
+        self._held_reasoning = ""
+
+    def extract_tool_calls_streaming(self, previous_text, current_text, delta_text, previous_token_ids,
+                                     current_token_ids, delta_token_ids, request) -> DeltaMessage | None:
+        first = not self._parser_engine._streaming_initialized
+        delta = self._release(super().extract_tool_calls_streaming(
+            previous_text, current_text, delta_text, previous_token_ids, current_token_ids, delta_token_ids, request))
+        if first and delta is not None and delta.reasoning:
+            self._held_reasoning = delta.reasoning
+            delta = _joined(DeltaMessage(content=delta.content) if delta.content else None,
+                            DeltaMessage(tool_calls=delta.tool_calls) if delta.tool_calls else None)
+        return delta
+
+    def finish_streaming(self) -> DeltaMessage | None:
+        return self._release(super().finish_streaming())
+
+    def _release(self, delta: DeltaMessage | None) -> DeltaMessage | None:
+        if not self._held_reasoning:
+            return delta
+        held, self._held_reasoning = self._held_reasoning, ""
+        if delta is None:
+            return DeltaMessage(reasoning=held)
+        delta.reasoning = held + (delta.reasoning or "")
+        return delta
 
 
 # As vLLM's make_adapters does, so the serving layer finds the adapters.

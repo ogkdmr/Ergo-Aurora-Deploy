@@ -339,8 +339,9 @@ PYTHONPATH=plugin python scripts/toolcall_probe.py classify raw.jsonl --json rep
   and the stop. The results go to `toolcall_classes.txt` and `toolcall_report.json`.
 - **Status:** Pending the node run. On CPU, the replay turns toy-027's 31-token output,
   `<ctrl3>{"name":"Bash","arguments":<ctrl2>{...}}<ctrl4>`, into exactly the answer OpenClaude got. The reasoning
-  adapter no longer leaves control-token text in `reasoning` or `content`; the strict xfails left in
-  `tests/chat/test_toolcall_classify.py` describe the parser bugs the probe found that are not fixed yet.
+  adapter no longer leaves control-token text in `reasoning` or `content`, and any split of an output into deltas
+  parses as one token per delta does (`tests/chat/test_parser_splits.py`); the strict xfail left in
+  `tests/chat/test_toolcall_classify.py` describes the parser bug the probe found that is not fixed yet.
 
 **Validate a deployment unattended:**
 `qsub -A <project> -v VARIANTS="eager fp8kv",TESTS=1,AGENTS=1,ERGO_MAX_MODEL_LEN=131072 scripts/pbs_serve_probe.sh`

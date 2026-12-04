@@ -112,13 +112,13 @@ def test_no_control_token_text_reaches_a_field(replayer, prompt, case, path):
     assert res[path] == res["engine_stream" if path == "stream" else "engine_full"]
 
 
-@pytest.mark.xfail(strict=True, reason="#20: after <ctrl2> the DelegatingParser hands the tool adapter the "
-                   "reasoning pass's content text but all the delta's ids: a <ctrl1> the reasoning pass consumed has "
-                   "ids and no text, so its anchor is deferred and the rest of the stream is misplaced")
 @pytest.mark.parametrize("chunk", [4, 5])
 def test_coalesced_deltas_parse_like_single_tokens(replayer, prompt, chunk):
-    """A busy server merges deltas. Reasoning reopened in content right after <ctrl2> (the parser's own
-    `<ctrl1>` rule) must parse the same in a merged delta: today "more" moves to content with a literal <ctrl2>."""
+    """A busy server merges deltas. Reasoning reopened in content right after <ctrl2> (the parser's own `<ctrl1>`
+    rule) must parse the same in a merged delta. It didn't: after <ctrl2> the DelegatingParser handed the tool
+    adapter the reasoning pass's content text, which lacked the <ctrl1> it consumed, with all the delta's ids, so
+    "more" moved to content with a literal <ctrl2> (chunk 4), or the first reasoning was replaced (chunk 5).
+    test_parser_splits checks any split of any output."""
     out = ids_of(replayer.tok, "r", 2, "a", 1, "more", 2, "b", 100)
     _, res, _ = classify(replayer, prompt, out, chunks=(1, chunk))
     assert res["stream"] == {"reasoning": "rmore", "content": "ab", "calls": []}
