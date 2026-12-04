@@ -131,6 +131,47 @@ def test_cli_compares_a_reference_with_an_endpoint(tmp_path, capsys):
     assert "ALL" in capsys.readouterr().out
 
 
+class NaNForOne(StubVLLM):
+    """vLLM's answer to a NaN logprob (job 9159870) for the prompt starting with token 99; the reference otherwise."""
+
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if req["prompt"][0] == 99:
+            body = json.dumps({"error": {"message": "Out of range float values are not JSON compliant: nan",
+                                         "type": "BadRequestError", "param": None, "code": 400}}).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            return self.wfile.write(body)
+        self._send({"choices": [{"text": "", "prompt_logprobs": as_vllm(REF)}]})
+
+
+def test_cli_reports_a_failed_request_per_prompt(tmp_path, capsys):
+    """One prompt's request fails: its row says why, the others are still compared, and the exit status is 1."""
+    ref = tmp_path / "ref.json"
+    ref.write_text(json.dumps({"meta": {"top_k": 2}, "prompts": [
+        {"text": "ok", "token_ids": TOKENS, "reference": REF},
+        {"text": "nan", "token_ids": [99] + TOKENS[1:], "reference": REF}]}))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), NaNForOne)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        out = tmp_path / "cmp.json"
+        rc = hrl.main(["--reference", str(ref), "--endpoint", f"http://127.0.0.1:{server.server_address[1]}",
+                       "--out", str(out)])
+    finally:
+        server.shutdown()
+    assert rc == 1
+    data = json.loads(out.read_text())
+    ok, nan = data["prompts"]
+    assert ok["comparison"]["top1_agree"] == 1.0 and "vllm_error" not in ok
+    assert nan["vllm_error"] == "HTTP 400: Out of range float values are not JSON compliant: nan"
+    assert "comparison" not in nan and data["overall"]["positions"] == 3
+    printed = capsys.readouterr().out
+    assert "ERROR HTTP 400: Out of range float values" in printed and "ALL" in printed
+    assert "1 of 2 requests failed" in printed
+
+
 # ---- the reference step on CPU (transformers >= 5.26.0) -------------------------------------------------------------
 @pytest.fixture(scope="module")
 def tiny(tmp_path_factory):

@@ -20,7 +20,8 @@ transformers >= 5.26.0 (the ergo-ref venv over the frameworks module), not vLLM 
 
 vLLM's prompt_logprobs[j] is log P(token j | tokens < j), the reference's position j - 1. The comparison reports per
 prompt and overall: top-1 agreement (the same argmax), |delta logprob| of the actual next token (mean, max) and of the
-tokens in both top-k lists. Stdlib only outside the reference step, so it can run anywhere.
+tokens in both top-k lists. A request vLLM fails (e.g. HTTP 400 for a NaN logprob) is reported in its prompt's row,
+and the exit status is then 1. Stdlib only outside the reference step, so it can run anywhere.
 """
 import argparse
 import contextlib
@@ -30,6 +31,7 @@ import os
 import struct
 import sys
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -396,12 +398,29 @@ def overall(rows: list[dict]) -> dict:
             "topk_pairs": pairs}
 
 
-def report(prompts: list[dict], rows: list[dict]) -> str:
+def request_error(e: Exception) -> str:
+    """A failed vLLM request, with the server's own message when it sent one (e.g. a NaN logprob: HTTP 400)."""
+    if isinstance(e, urllib.error.HTTPError):
+        try:
+            body = json.loads(e.read().decode())
+            return f"HTTP {e.code}: {(body.get('error') or {}).get('message') or body}"[:300]
+        except Exception:
+            return f"HTTP {e.code}"
+    return f"{type(e).__name__}: {e}"[:300]
+
+
+def report(prompts: list[dict]) -> str:
+    """One row per prompt (its `comparison`, or its `vllm_error`), then ALL over the compared ones."""
     head = f"{'prompt':<44}{'pos':>5}{'top1':>8}{'|dlp| next mean':>17}{'max':>8}{'top-k mean':>12}{'max':>8}"
     lines = [head]
-    for p, r in zip(prompts + [{"text": "ALL"}], rows + [overall(rows)]):
+    rows = [p["comparison"] for p in prompts if "comparison" in p]
+    for p in prompts + ([{"text": "ALL", "comparison": overall(rows)}] if rows else []):
         name = p.get("text") or (json.dumps(p["chat"]) if "chat" in p else f"{len(p['token_ids'])} token ids")
         name = name[:42].replace("\n", " ")
+        if "comparison" not in p:
+            lines.append(f"{name:<44}ERROR {p.get('vllm_error')}")
+            continue
+        r = p["comparison"]
         lines.append(f"{name:<44}{r['positions']:>5}{r['top1_agree']:>8.1%}{r['next_mean']:>17.4f}"
                      f"{r['next_max']:>8.3f}{r['topk_mean']:>12.4f}{r['topk_max']:>8.3f}")
     return "\n".join(lines)
@@ -437,22 +456,27 @@ def main(argv=None):
                          "torch": torch.__version__, "device": args.device, "top_k": args.top_k,
                          "seconds": round(time.time() - t0, 1)},
                 "prompts": [{**p, "reference": pos} for p, pos in zip(prompts, positions)]}
+    errors = 0
     if args.endpoint:
         model = args.served_model or served_model(args.endpoint)
         top_k = data["meta"]["top_k"]
-        rows = []
         for p in data["prompts"]:
-            raw = fetch_prompt_logprobs(args.endpoint, model, p["token_ids"], top_k)
-            p["vllm"] = vllm_positions(raw, p["token_ids"], top_k)
+            try:  # one failed request (e.g. a NaN logprob, which vLLM answers with HTTP 400) is that prompt's row
+                raw = fetch_prompt_logprobs(args.endpoint, model, p["token_ids"], top_k)
+                p["vllm"] = vllm_positions(raw, p["token_ids"], top_k)
+            except (urllib.error.URLError, OSError, ValueError, RuntimeError) as e:
+                p["vllm_error"] = request_error(e)
+                errors += 1
+                continue
             p["comparison"] = compare(p["reference"], p["vllm"])
-            rows.append(p["comparison"])
+        rows = [p["comparison"] for p in data["prompts"] if "comparison" in p]
         data["meta"].update({"endpoint": args.endpoint, "served_model": model})
-        data["overall"] = overall(rows)
-        print(report(data["prompts"], rows))
+        data["overall"] = overall(rows) if rows else None
+        print(report(data["prompts"]))
     with open(args.out, "w") as f:
         json.dump(data, f)
-    print(f"wrote {args.out}")
-    return 0
+    print(f"wrote {args.out}" + (f"; {errors} of {len(data['prompts'])} requests failed" if errors else ""))
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":
