@@ -79,9 +79,11 @@ def test_reasoning_content_and_tool_call(tiny, streaming):
 
 @pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize(("prompt_tail", "expected"), [((1,), ("brown", "")), ((1, 2), ("", "brown"))])
-def test_prompt_tail_picks_reasoning_or_content(tiny, streaming, prompt_tail, expected):
+def test_prompt_tail_picks_reasoning_or_content(tiny, streaming, prompt_tail, expected, monkeypatch):
     """Output after an open `<ctrl1>` is reasoning; after a closed `<ctrl2>` (thinking off or a
-    continued final message), it is content."""
+    continued final message), it is content. (Without the promotion of a turn that never leaves
+    reasoning, test_a_turn_that_never_leaves_reasoning_answers_with_it.)"""
+    monkeypatch.setenv("ERGO_PARSER_PROMOTE_REASONING", "0")
     prompt = ids_of(tiny, "User", 0, "hi", 100, "\nAssistant", 0, *prompt_tail)
     ids = ids_of(tiny, "brown")
     request = _request()
@@ -196,7 +198,7 @@ def test_parser_engines_share_the_tokenizer_tables_and_nothing_else(ergo):
     assert a._resolved_token_ids is b._resolved_token_ids and a._lexer._shape is b._lexer._shape
     assert a._scanner is not b._scanner and a._lexer is not b._lexer
     vllm_engine = StreamingParserEngine(ergo_config(), ergo)
-    assert set(vars(a)) == set(vars(vllm_engine)) | {"hand_off"}
+    assert set(vars(a)) == set(vars(vllm_engine)) | {"hand_off", "reasoning_only"}
     assert a._resolved_token_ids == vllm_engine._resolved_token_ids and a._has_drops
 
 
@@ -225,3 +227,34 @@ def test_parsers_on_one_tokenizer_stream_independently(ergo):
                 entry["arguments"] += call.function.arguments or ""
     assert [(r, c, list(calls.values())) for r, c, calls in got] == alone
     assert alone[1] == ("rmore", "abc", [])
+
+
+@pytest.mark.parametrize("promote", ["1", "0"], ids=["default", "promotion_off"])
+def test_a_turn_that_never_leaves_reasoning_answers_with_it(ergo, promote, monkeypatch):
+    """Codex's "no last agent message" (#20, job 9160006: 5 of 356 answer turns): the model wrote its answer without
+    the empty reasoning block, `{...}<ctrl100>`, all of it reasoning. By default that text is the answer: moved there
+    non-streaming (as /v1/responses' response.completed is built), sent again as content at the end of a stream
+    (its reasoning deltas are out already). ERGO_PARSER_PROMOTE_REASONING=0 keeps it reasoning only."""
+    monkeypatch.setenv("ERGO_PARSER_PROMOTE_REASONING", promote)
+    answer = '{"id":"toy-009","word":"aurora","reversed":"arorua","length":6}'
+    ids, prompt = ids_of(ergo, answer, 100), ids_of(ergo, "\nAssistant", 0, 1)
+    request = _request(tools=WEATHER)
+    streamed = _stream(_registered_parser(ergo, request), ergo, ids, request, prompt)
+    full = _parse(_registered_parser(ergo, request), ergo, ids, request)
+    alone = _parse(ErgoParser(ergo, request.tools), ergo, ids, request)
+    if promote == "1":
+        assert streamed == (answer, answer, []) and full == alone == (None, answer, [])
+    else:
+        assert streamed == (answer, "", []) and full == alone == (answer, None, [])
+
+
+@pytest.mark.parametrize("markup", [(3, 4), (4,)], ids=["call", "stray_ctrl4"])
+def test_a_call_written_while_reasoning_is_not_promoted(ergo, markup):
+    """Promoting it would make the call's JSON the answer, as toy-027's leaked call did; it stays reasoning
+    (ERGO_PARSER_RECOVER parses it as the call)."""
+    call = '{"name":"get_weather","arguments":{"city":"Paris"}}'
+    parts = ["Let me check.", *([3] if 3 in markup else []), call, 4, 100]
+    ids, prompt = ids_of(ergo, *parts), ids_of(ergo, "\nAssistant", 0, 1)
+    request = _request(tools=WEATHER)
+    assert _stream(_registered_parser(ergo, request), ergo, ids, request, prompt) == ("Let me check." + call, "", [])
+    assert _parse(_registered_parser(ergo, request), ergo, ids, request) == ("Let me check." + call, None, [])

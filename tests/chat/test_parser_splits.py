@@ -6,7 +6,9 @@ DelegatingParser and by ErgoParser alone: streamed one token per delta, split at
 non-streaming (on the server also /v1/responses' final parse with the streamed parser). All must agree, and the server
 must give what ErgoParser gives. Two differences come from vLLM and stay (data/parser_golden.json pins them on
 well-formed turns): a call whose body is not a JSON object streams with empty arguments but parses with the raw body,
-and the server's non-streaming parse drops whitespace-only content next to calls.
+and the server's non-streaming parse drops whitespace-only content next to calls. A turn that never leaves reasoning
+answers with its reasoning (on by default), which a stream has already sent as reasoning: it keeps it there, where
+the non-streaming parse moves it.
 """
 import importlib.util
 import json
@@ -65,15 +67,19 @@ def comparable(result):
 
     calls = [(c["name"], args(c["arguments"])) for c in result["calls"]]
     content = result["content"] if result["content"].strip() or not calls else ""
-    return {"reasoning": result["reasoning"], "content": content, "calls": calls}
+    reasoning = "" if content and content == result["reasoning"] and not calls else result["reasoning"]   # promoted
+    return {"reasoning": reasoning, "content": content, "calls": calls}
 
 
+@pytest.mark.parametrize("promote", ["1", "0"], ids=["default", "promotion_off"])
 @settings(max_examples=EXAMPLES, deadline=None, derandomize=True, database=None,
-          suppress_health_check=[HealthCheck.too_slow])
+          suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture])
 @given(parts=PARTS, end=END, thinking=st.booleans(), data=st.data())
 @example(parts=["r", 2, "a", 1, "more", 2, "b"], end="<ctrl100>", thinking=True, data=None)   # 5 then 3 tokens
 @example(parts=[3, '"', '"', 4], end="<ctrl100>", thinking=False, data=None)   # a JSON string as the call body
-def test_any_split_parses_like_single_tokens_and_like_non_streaming(replayer, prompts, parts, end, thinking, data):
+def test_any_split_parses_like_single_tokens_and_like_non_streaming(replayer, prompts, parts, end, thinking, data,
+                                                                    promote, monkeypatch):
+    monkeypatch.setenv("ERGO_PARSER_PROMOTE_REASONING", promote)   # the parsers read it when built, below
     tok = replayer.tok
     out = ids_of(tok, *parts) + {"<ctrl100>": [tok.control_ids["<ctrl100>"]], "<eos>": [tok.eos_token_id]}.get(end, [])
     if data is None:

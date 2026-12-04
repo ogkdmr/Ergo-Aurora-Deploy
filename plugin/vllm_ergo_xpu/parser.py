@@ -7,7 +7,9 @@ An Ergo assistant turn, after the `<ctrl0><ctrl1>` opening of the prompt::
 
     ...reasoning...<ctrl2>content<ctrl3>{"name":"f","arguments":{...}}<ctrl4>
 
-Stray CONTROL tokens are dropped, and a `<ctrl1>` in content reopens reasoning.
+Stray CONTROL tokens are dropped, and a `<ctrl1>` in content reopens reasoning. A turn that never leaves reasoning
+(no `<ctrl2>`: the model wrote its answer without closing the reasoning block) answers with that text, unless it
+holds a call's `<ctrl3>`/`<ctrl4>` or ERGO_PARSER_PROMOTE_REASONING=0.
 
 The server splits the work between two adapters of ErgoParser (vLLM's DelegatingParser): the reasoning adapter
 parses until reasoning ends, the tool adapter parses the rest. Both must give what ErgoParser alone gives, with no
@@ -16,6 +18,7 @@ control-token text in any field (#20).
 import copy
 import functools
 import json
+import os
 import weakref
 from collections.abc import Sequence
 
@@ -122,6 +125,19 @@ class _ErgoStreamingEngine(StreamingParserEngine):
     def reset(self, initial_state: ParserState | None = None) -> None:
         super().reset(initial_state=initial_state)
         self.hand_off = False
+        # Until a transition leaves reasoning, or call markup turns up in it: a call written while reasoning is not an
+        # answer, and promoting it would put the call's JSON in the answer, as toy-027's leaked call did.
+        self.reasoning_only = self.state is ParserState.REASONING
+
+    def _on_terminal(self, terminal: str, value: str):
+        if self.state is ParserState.REASONING and terminal in ("TOOL_START", "TOOL_END"):
+            self.reasoning_only = False
+        return super()._on_terminal(terminal, value)
+
+    def _apply_transition(self, transition: Transition, value: str):
+        if transition.next_state is not ParserState.REASONING:
+            self.reasoning_only = False
+        return super()._apply_transition(transition, value)
 
     def _process_scanner_items(self, items):
         if not self.hand_off:
@@ -166,6 +182,9 @@ class ErgoParser(ParserEngine):
         chat_kwargs = kwargs.get("chat_template_kwargs") or {}
         thinking_off = chat_kwargs.get("enable_thinking", True) is False
         self._prompt_state: ParserState | None = ParserState.CONTENT if thinking_off else None
+        self._promote = os.environ.get("ERGO_PARSER_PROMOTE_REASONING", "1") == "1"
+        self._reasoning_text: list[str] = []   # streamed so far, while reasoning_only (for the promotion)
+        self._single_pass = False
         super().__init__(_WithoutSpecialTokens(tokenizer), tools, **kwargs)
         self.model_tokenizer = tokenizer
         self._engine = _ErgoStreamingEngine.for_parser(self.parser_engine_config, tokenizer)
@@ -191,6 +210,7 @@ class ErgoParser(ParserEngine):
         super()._reset(state)
         if state == ParserState.CONTENT:
             self._reasoning_ended = True
+        self._reasoning_text = []
 
     def extract_reasoning_streaming(self, previous_text, current_text, delta_text, previous_token_ids,
                                     current_token_ids, delta_token_ids):
@@ -231,7 +251,27 @@ class ErgoParser(ParserEngine):
         if finished and self._deferred_content:
             delta = _joined(delta, DeltaMessage(content=self._deferred_content))
             self._deferred_content = ""
+        if self._promote and self._engine.reasoning_only and not self._single_pass:
+            if delta is not None and delta.reasoning:
+                self._reasoning_text.append(delta.reasoning)
+            if finished and self._reasoning_text:
+                # The stream already sent this text as reasoning, which can't be taken back: it is sent again as
+                # the answer, as vLLM's NemotronV3 parser does (force_nonempty_content). Holding reasoning back
+                # until the turn shows whether it closes would leave a long-thinking stream silent for minutes.
+                delta = _joined(delta, DeltaMessage(content="".join(self._reasoning_text)))
+                self._reasoning_text = []
         return delta
+
+    def _single_pass_parse(self, text, token_ids, initial_state: ParserState | None = None):
+        """vLLM's single pass; a turn that never left reasoning answers with its reasoning, which is then empty."""
+        self._single_pass = True
+        try:
+            reasoning, content, info = super()._single_pass_parse(text, token_ids, initial_state=initial_state)
+        finally:
+            self._single_pass = False
+        if self._promote and self._engine.reasoning_only and reasoning:
+            return None, reasoning, info
+        return reasoning, content, info
 
     def reasoning_and_tool_pass_content(self, model_output: str) -> tuple[str | None, str | None]:
         """The non-streaming reasoning pass of the server's DelegatingParser: this grammar's reasoning, and the
