@@ -350,8 +350,14 @@ FP8 is then compared with BF16. The `quality_torch` variant compares the torch p
 `QUALITY_BASE`, a `quality.jsonl` from an earlier job. Wrong needles and `DRIFT` verdicts go to `summary.txt` without
 failing the job; failed requests fail it.
 
-**Pending:** the first node run. Until it calibrates them, the verdict's limits are provisional: mean |Δlogprob| ≤
-0.05 nats, and every flip a near-tie (swing ≤ 0.5 nats).
+**First node run** (job 9159870; details in `docs/JOURNAL.md`):
+- Needles 9/9 at up to 128K in both BF16 and FP8 KV.
+- FP8 vs BF16: CONSISTENT. Mean |Δlogprob| 0.0173, against a BF16 run-to-run floor of 0.0135.
+- The floor itself is high for greedy decoding: only 9/22 outputs identical between two BF16 runs.
+- NaN logprobs in 2/24 prompts of the first BF16 run, not reproducible on rerun (#6).
+
+The verdict's limits are still the provisional ones (mean |Δlogprob| ≤ max(0.05, 2× the floor), and no more wide flips
+than 2× the floor's), until that noise is understood.
 
 ## Gotchas
 
