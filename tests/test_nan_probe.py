@@ -23,7 +23,8 @@ NAN_400 = b'{"error":{"message":"Out of range float values are not JSON complian
 
 class FakeVllm(http.server.BaseHTTPRequestHandler):
     """Greedy chat with logprobs. `server.nan` holds (prompt text, request number of that text) pairs to answer with
-    the NaN 400; `server.status` other than 200 fails every request. Records in-flight peaks."""
+    the NaN 400, `server.nan_200` pairs to answer with a NaN logprob in a 200 response; `server.status` other than 200
+    fails every request. Records in-flight peaks."""
 
     def do_POST(self):
         srv = self.server
@@ -48,6 +49,8 @@ class FakeVllm(http.server.BaseHTTPRequestHandler):
         n = body["max_tokens"]
         content = [{"token": f"token_id:{i}", "logprob": -0.1, "top_logprobs": [{"token": f"token_id:{i}",
                                                                                   "logprob": -0.1}]} for i in range(n)]
+        if (text, nth) in srv.nan_200:
+            content[2]["logprob"] = float("nan")   # json.dumps writes NaN, which Python's json reads back
         out = json.dumps({"choices": [{"index": 0, "message": {"content": "x"}, "logprobs": {"content": content},
                                        "token_ids": list(range(n)), "finish_reason": "length"}]}).encode()
         self.send_response(200)
@@ -63,7 +66,7 @@ class FakeVllm(http.server.BaseHTTPRequestHandler):
 @pytest.fixture
 def fake_vllm():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeVllm)
-    server.lock, server.requests, server.seen, server.nan = threading.Lock(), [], {}, set()
+    server.lock, server.requests, server.seen, server.nan, server.nan_200 = threading.Lock(), [], {}, set(), set()
     server.inflight = server.peak = 0
     server.delay, server.status = 0.05, 200
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -116,6 +119,16 @@ def test_nan_failures_are_counted_per_prompt_repetition_and_pass(fake_vllm, prom
     bodies = fake_vllm.requests
     assert all(b["logprobs"] is True and b["top_logprobs"] == 5 and b["temperature"] == 0 for b in bodies)
     assert len({b["cache_salt"] for b in bodies}) == 24
+
+
+def test_a_nan_logprob_inside_a_200_response_counts_too(fake_vllm, prompts, tmp_path):
+    fake_vllm.nan_200 = {("prompt 1", 1)}
+    r, rows = run(fake_vllm, prompts, tmp_path / "nan.jsonl", "--passes", "c2x1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    (bad,) = [x for x in rows[1:-1] if x["outcome"] != "ok"]
+    assert (bad["id"], bad["outcome"], bad["status"]) == ("p1", "nan", 200)
+    assert bad["detail"] == "in a 200 response: non-finite logprob at generated token 2"
+    assert "nan probe: 6 requests, 1 nan in 1 prompts, 0 errors" in r.stdout
 
 
 def test_a_pass_keeps_its_concurrency(fake_vllm, prompts, tmp_path):

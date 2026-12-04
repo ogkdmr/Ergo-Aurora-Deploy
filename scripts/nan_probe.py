@@ -9,8 +9,9 @@ usage: nan_probe.py run http://HOST:PORT --out nan.jsonl [--passes c16x2,c1x1,c2
 run: a pass `c<C>x<R>` sends the prompt set R times with C requests in flight (c1: one at a time). Each request is
 quality_probe.py's: a greedy chat completion with logprobs and top_logprobs, thinking off, its own cache_salt. When
 a logprob is NaN, vLLM cannot serialize the response and answers HTTP 400 "Out of range float values are not JSON
-compliant: nan" (job 9159870): that is a NaN failure, counted per prompt, repetition and pass. Every request is a
-JSONL row with its wall-clock start and end. --deadline-s: no request starts later than that many seconds after the
+compliant: nan" (job 9159870): that is a NaN failure, counted per prompt, repetition and pass, and so is a NaN or
+inf logprob inside a 200 response (quality_probe's NonFiniteError). Every request is a JSONL row with its wall-clock
+start and end. --deadline-s: no request starts later than that many seconds after the
 first; the ones left are counted as skipped.
 
 reports: the ERGO_NAN lines that a server with ERGO_NAN_CHECK=1 logged (plugin/vllm_ergo_xpu/nan_check.py): how many
@@ -47,7 +48,9 @@ def parse_passes(spec):
 
 def classify(e):
     """(outcome, http status, detail) of a failed request: 'nan' for vLLM's out-of-range-float 400 (NaN or inf in
-    the response), 'error' otherwise."""
+    the response) or a non-finite logprob that did arrive, 'error' otherwise."""
+    if isinstance(e, qp.NonFiniteError):
+        return "nan", 200, f"in a 200 response: {e}"
     if isinstance(e, urllib.error.HTTPError):
         body = e.read().decode(errors="replace")[:300]
         m = OUT_OF_RANGE.search(body)
