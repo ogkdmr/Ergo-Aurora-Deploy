@@ -127,7 +127,7 @@ run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, EXTRA and STEPS
   after_step $v kv_probe $rc || return 1
   fi
 
-  curl -s localhost:$PORT/metrics > $V/metrics.txt
+  curl -sf -m 10 localhost:$PORT/metrics > $V/metrics.txt || fail "[$v] /metrics (curl exit $?)"
   grep -E "^vllm:(prefix_cache_(hits|queries)_total|num_preemptions_total)" $V/metrics.txt >> $S
   stop_server
 }

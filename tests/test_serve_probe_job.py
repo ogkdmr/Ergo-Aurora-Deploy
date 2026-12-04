@@ -16,12 +16,17 @@ REPO = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(not Path("/etc/zsh.zshrc.local").exists(),
                                 reason="needs the Aurora module environment")
 # A healthy but useless "vLLM": 200 and {} for every request, on the port in argv[1]. GET /die makes it
-# exit, as a server crash during a step would.
+# exit, as a server crash during a step would. argv[2] "metrics500" or "metricshang" breaks /metrics.
 STUB_SERVER = """\
-import os, sys
+import os, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+MODE = sys.argv[2] if len(sys.argv) > 2 else ""
 class Handler(BaseHTTPRequestHandler):
     def ok(self):
+        if self.path == "/metrics" and MODE == "metrics500":
+            return self.send_error(500)
+        if self.path == "/metrics" and MODE == "metricshang":
+            time.sleep(30)
         self.send_response(200)
         self.send_header("content-type", "application/json")
         self.end_headers()
@@ -96,8 +101,8 @@ class Job:
     def serve(self, body: str):
         self.script(self.repo / "scripts" / "serve_ergo.sh", f"#!/bin/zsh\n{body}\n")
 
-    def healthy_server(self):
-        self.serve(f"exec python3 {self.tmp}/stub_server.py $PORT")
+    def healthy_server(self, mode=""):
+        self.serve(f"exec python3 {self.tmp}/stub_server.py $PORT {mode}")
 
     def run(self, port=None, **env):
         r = subprocess.run(["zsh", str(self.repo / "scripts" / "pbs_serve_probe.sh")], capture_output=True,
@@ -168,6 +173,17 @@ def test_job_fails_when_a_kv_probe_exits_non_zero(job):
     r = job.run(VARIANTS="eager_cap")  # steps: kvcap
     assert r.returncode == 1, r.summary
     assert "FAIL [eager_cap] kv_probe capacity (exit 3)" in r.summary
+
+
+@pytest.mark.parametrize("mode, curl_exit", [("metrics500", 22), ("metricshang", 28)])
+def test_job_fails_when_the_final_metrics_request_fails(job, mode, curl_exit):
+    """Copilot: the last /metrics request had no timeout and its failure was ignored, so a server that
+    broke after the last step still gave JOB DONE. Now -m 10, and a failure fails the variant."""
+    job.healthy_server(mode)
+    job.script(job.repo / "scripts" / "probe_api.py", "print('PASS stub')\n")
+    r = job.run()
+    assert r.returncode == 1, r.summary
+    assert f"FAIL [installed] /metrics (curl exit {curl_exit})" in r.summary
 
 
 def test_job_runs_its_tests_from_the_checkout_even_with_ergo_python_set(job):
