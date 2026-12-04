@@ -317,3 +317,16 @@ def test_recovery_keeps_text_that_only_looks_like_a_control_token(ergo, streamin
     # A parse without token ids keeps it too, rather than guess.
     _, _, alone = ErgoParser(ergo, request.tools).parse(ergo.decode(ids), request, enable_auto_tools=True)
     assert [c.arguments for c in alone] == [json.dumps({"city": "a <ctrl2> b"})]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("tool_choice", ["none", "auto"])
+def test_a_call_whose_name_is_not_a_string_is_no_call(ergo, streaming, tool_choice):
+    """Review of #27. The non-streaming reasoning pass built a FunctionCall from `"name":123`, which raised and failed
+    the request, even with tool_choice none. Such a call is now no call, like a body that is not JSON."""
+    request = _request(tools=WEATHER, tool_choice=tool_choice)
+    ids = ids_of(ergo, "r", 2, "ok", 3, '{"name":123,"arguments":{}}', 4, 100)
+    for parser in (_registered_parser(ergo, request), ErgoParser(ergo, request.tools)):
+        reasoning, content, calls = (_stream(parser, ergo, ids, request, ids_of(ergo, "\nAssistant", 0, 1))
+                                     if streaming else _parse(parser, ergo, ids, request))
+        assert (reasoning, content, calls) == ("r", "ok", []), type(parser).__name__

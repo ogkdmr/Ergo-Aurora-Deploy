@@ -254,6 +254,12 @@ class ErgoParser(ParserEngine):
     def _note_request(self, request) -> None:
         self._shows_reasoning = getattr(request, "include_reasoning", True) is not False
 
+    def _extract_name_and_args(self, raw_body: str) -> tuple[str, str]:
+        """vLLM's, with a name that is not a string taken for no name: the call is then no call, like a body that is
+        not JSON. vLLM built a FunctionCall from it, which raised and failed the request (#27 review)."""
+        name, args = super()._extract_name_and_args(raw_body)
+        return (name if isinstance(name, str) else ""), args
+
     def get_streaming_fallback_content(self, text, request):
         """None. The DelegatingParser calls this, with the request, just before the reasoning adapter's
         finish_streaming, which promotes: the streaming reasoning pass sees no request otherwise."""
@@ -345,8 +351,8 @@ class ErgoParser(ParserEngine):
         the content is clean either way. It reads the output's token ids, which ErgoDelegatingParser hands it; the
         tool pass reads text only.
         """
-        if request is not None:
-            self._note_request(request)
+        if request is not None:   # its tools, and tool_choice none, which leaves calls out (#27 review)
+            self._check_skip_tool_parsing(request)
         reasoning, content, info = self._single_pass_parse(model_output, token_ids)
         found = {call.id for call in info.tool_calls}
         calls = "".join(f"{FUNCTION_START}{slot.args}{FUNCTION_END}" for slot in self._tool_slots if slot.id in found)
