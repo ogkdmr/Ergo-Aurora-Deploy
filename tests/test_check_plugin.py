@@ -56,7 +56,30 @@ def test_rejects_a_pth_file_pointing_at_a_symlink_to_the_checkout(tmp_path):
     link.symlink_to(checkout)
     found = problems(link / "vllm_ergo_xpu" / "__init__.py", entry_points(link), site)
     assert any(f"imports from {checkout.resolve() / 'vllm_ergo_xpu'}" in p for p in found)
-    assert any(f"at {checkout.resolve()}," in p for p in found)
+    assert any(f"at {checkout.resolve() / 'vllm_ergo_xpu-0.2.0.dist-info'}, outside" in p for p in found)
+
+
+def test_rejects_metadata_symlinked_from_outside_the_env(tmp_path):
+    """Copilot: the entry point's location was checked as locate_file(""), the dist-info's parent, so a
+    *.dist-info symlinked from outside the env passed."""
+    site = tmp_path / "env" / "site-packages"
+    init = plugin(site)
+    meta, elsewhere = site / "vllm_ergo_xpu-0.2.0.dist-info", tmp_path / "elsewhere.dist-info"
+    meta.rename(elsewhere)
+    meta.symlink_to(elsewhere)
+    found = problems(init, entry_points(site), site)
+    assert any(f"at {elsewhere.resolve()}, outside" in p for p in found)
+
+
+def test_rejects_an_entry_points_file_symlinked_from_outside(tmp_path):
+    site = tmp_path / "env" / "site-packages"
+    init = plugin(site)
+    outside = tmp_path / "entry_points.txt"
+    outside.write_text(ENTRY_POINTS)
+    (site / "vllm_ergo_xpu-0.2.0.dist-info" / "entry_points.txt").unlink()
+    (site / "vllm_ergo_xpu-0.2.0.dist-info" / "entry_points.txt").symlink_to(outside)
+    found = problems(init, entry_points(site), site)
+    assert any("entry_points.txt resolve outside it" in p for p in found)
 
 
 def test_rejects_a_symlinked_package_inside_the_env(tmp_path):

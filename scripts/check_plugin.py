@@ -36,6 +36,12 @@ def site_dirs() -> set[Path]:
     return {Path(sysconfig.get_path(key)).resolve() for key in ("purelib", "platlib")}
 
 
+def metadata_dir(dist) -> Path | None:
+    """The distribution's own *.dist-info directory, symlinks resolved; None if importlib keeps no path."""
+    path = getattr(dist, "_path", None)  # where importlib.metadata.PathDistribution keeps it
+    return Path(path).resolve() if path is not None else None
+
+
 def plugin_entry_points() -> list:
     """The ergo_xpu entry points vLLM's loader sees (one per distribution name, first on sys.path)."""
     return [ep for ep in importlib.metadata.entry_points(group=GROUP) if ep.name == NAME]
@@ -53,14 +59,17 @@ def provenance_problems(origin: str | None, eps: list, sites: set[Path]) -> list
     if len(eps) != 1:
         problems.append(f"{len(eps)} {NAME} entry points in {GROUP}, expected 1")
     for ep in eps:
-        where = Path(ep.dist.locate_file("")).resolve()
-        label = f"{ep.dist.name} {ep.dist.version} at {where}"
+        meta = metadata_dir(ep.dist)
+        label = f"{ep.dist.name} {ep.dist.version} at {meta}"
         if ep.value != VALUE:
             problems.append(f"{NAME} = {ep.value} ({label}), expected {VALUE}")
-        if where not in sites:
+        if meta is None or meta.parent not in sites:
             problems.append(f"the {NAME} entry point comes from {label}, outside {inside}")
-        elif (INIT not in {str(f) for f in ep.dist.files or ()}
-              or Path(ep.dist.locate_file(INIT)).resolve() != init):
+            continue
+        leaving = sorted(f.name for f in meta.iterdir() if f.resolve().parent != meta)
+        if leaving:  # e.g. an entry_points.txt symlinked from elsewhere
+            problems.append(f"{label}: {', '.join(leaving)} resolve outside it")
+        if INIT not in {str(f) for f in ep.dist.files or ()} or Path(ep.dist.locate_file(INIT)).resolve() != init:
             problems.append(f"{label} provides the entry point, but its RECORD does not list {init}")
     return problems
 
@@ -140,8 +149,7 @@ def main(argv=None) -> int:
     origin = spec.origin if spec else None
     eps = plugin_entry_points()
     print(f"plugin: {Path(origin).resolve().parent if origin else 'not importable'}; entry points: "
-          + (", ".join(f"{ep.dist.name} {ep.dist.version} at {Path(ep.dist.locate_file('')).resolve()}"
-                       for ep in eps) or "none"))
+          + (", ".join(f"{ep.dist.name} {ep.dist.version} at {metadata_dir(ep.dist)}" for ep in eps) or "none"))
     problems = provenance_problems(origin, eps, site_dirs()) if a.installed else []
     if not problems:
         try:
