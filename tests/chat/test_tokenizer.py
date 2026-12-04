@@ -1,5 +1,7 @@
 """ErgoTokenizer (ported from vLLM PR #71117 tests/tokenizers_/test_ergo.py)."""
 import pytest
+
+pytest.importorskip("vllm", reason="needs vLLM (Aurora frameworks module)")
 from conftest import MODEL, ctrl, ids_of, make_tiny_tokenizer
 
 from vllm_ergo_xpu.tokenizer import CONTROL_PIECES
