@@ -20,7 +20,7 @@ LIMITS = SimpleNamespace(tie=0.5, max_mean_dlp=0.05, noise_ratio=2.0)
 
 def row(id_, tokens, logprobs, top=None, **kw):
     return {"id": id_, "category": "test", "tokens": tokens, "logprobs": logprobs,
-            "top": top or [[[t, lp]] for t, lp in zip(tokens, logprobs)], **kw}
+            "top": top or [[[t, lp]] for t, lp in zip(tokens, logprobs)], "prompt_sha256": "h", **kw}
 
 
 def test_identical_outputs_match_exactly():
@@ -81,18 +81,19 @@ def test_runs_are_paired_by_id_and_unfair_pairs_are_left_out():
     results, s, excluded = qp.compare_runs(rows_a, rows_b, tie=0.5)
     assert [r["id"] for r in results] == ["ok"] and s["prompts"] == 1 and s["mean_dlp"] == pytest.approx(0.2)
     assert excluded == {"missing": ["only_a", "only_b"], "errors": ["err"], "non_finite": [],
-                        "prompt_mismatch": ["mism"]}
+                        "prompt_unverified": [], "prompt_mismatch": ["mism"]}
 
 
-def test_non_finite_rows_are_never_compared():
+def test_non_finite_rows_and_unhashed_prompts_are_never_compared():
     # json.loads accepts NaN: identical NaN rows once gave mean |dlogprob| nan and a CONSISTENT verdict
     nan, inf = float("nan"), float("inf")
     rows_a = [row("nan", [1], [nan]), row("top_inf", [1], [-0.1], top=[[[1, -0.1], [2, -inf]]]),
+              row("no_hash", [1], [-0.1], prompt_sha256=None), row("ok", [1], [-0.1])]
+    rows_b = [row("nan", [1], [nan]), row("top_inf", [1], [-0.1]), row("no_hash", [1], [-0.1]),
               row("ok", [1], [-0.1])]
-    rows_b = [row("nan", [1], [nan]), row("top_inf", [1], [-0.1]), row("ok", [1], [-0.1])]
     results, s, excluded = qp.compare_runs(rows_a, rows_b, tie=0.5)
     assert [r["id"] for r in results] == ["ok"]
-    assert excluded["non_finite"] == ["nan", "top_inf"]
+    assert excluded["non_finite"] == ["nan", "top_inf"] and excluded["prompt_unverified"] == ["no_hash"]
     assert qp.verdict(s, None, LIMITS)[0] == "CONSISTENT" and s["prompts"] == 1   # only the sound pair counts
     rows_a, rows_b = [row("nan", [1], [nan])], [row("nan", [1], [nan])]
     _, s, _ = qp.compare_runs(rows_a, rows_b, tie=0.5)
@@ -145,8 +146,8 @@ class FakeVllm(http.server.BaseHTTPRequestHandler):
     """Greedy chat with logprobs, deterministic per prompt: position i holds token t = (seed + 7i) % 900 + 10,
     logprob -0.1 - 0.001 i + `server.shift`, and the runner-up t + 1 `server.gap` nats behind. From
     `server.flip_at` on, the run takes the runner-up instead, as a perturbed run would. `server.status` != 200
-    fails the request; `server.no_logprobs` leaves logprobs out, and `server.nan_at` puts a NaN logprob at
-    that position (json.dumps writes NaN)."""
+    fails the request; `server.no_logprobs` leaves logprobs out, `server.no_prompt_ids` the prompt token ids,
+    and `server.nan_at` puts a NaN logprob at that position (json.dumps writes NaN)."""
 
     def reply(self, obj):
         body = json.dumps(obj).encode()
@@ -180,6 +181,8 @@ class FakeVllm(http.server.BaseHTTPRequestHandler):
                  "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
                               "logprobs": None if srv.no_logprobs else {"content": content},
                               "finish_reason": "length", "token_ids": tokens}]}
+        if srv.no_prompt_ids:
+            del reply["prompt_token_ids"]
         self.reply(reply)
 
     def log_message(self, *args):
@@ -191,7 +194,7 @@ def fake_vllm():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeVllm)
     server.length, server.shift, server.gap, server.flip_at = 12, 0.0, 0.3, None
     server.status, server.no_logprobs, server.requests = 200, False, []
-    server.nan_at = None
+    server.no_prompt_ids, server.nan_at = False, None
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield server
     server.shutdown()
@@ -251,6 +254,12 @@ def test_run_stops_at_a_server_that_gives_no_logprobs(fake_vllm, prompt_set, tmp
     r, rows = run(fake_vllm, prompt_set, tmp_path / "a.jsonl")
     assert r.returncode == 1 and "stopping" in r.stdout, r.stdout + r.stderr
     assert len(rows) == 2 and "no logprobs" in rows[1]["error"] and len(fake_vllm.requests) == 1
+
+
+def test_run_refuses_a_server_without_prompt_token_ids(fake_vllm, prompt_set, tmp_path):
+    fake_vllm.no_prompt_ids = True   # nothing would show both runs saw the same prompt: stop at once
+    r, rows = run(fake_vllm, prompt_set, tmp_path / "q.jsonl")
+    assert r.returncode == 1 and len(rows) == 2 and "prompt_token_ids" in rows[1]["error"]
 
 
 def test_run_records_nan_logprobs_as_errors_and_keeps_going(fake_vllm, prompt_set, tmp_path):

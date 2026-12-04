@@ -138,8 +138,10 @@ def cmd_run(a):
                 r = chat(base, a.model, p, a)
                 tokens, logprobs, top, text, finish = parse_choice(r)
                 prompt_ids = r.get("prompt_token_ids")
+                if not prompt_ids:   # without them two runs cannot be shown to have seen the same prompt
+                    raise ProtocolError("the response has no prompt_token_ids (return_token_ids ignored?)")
                 row.update(prompt_tokens=(r.get("usage") or {}).get("prompt_tokens"),
-                           prompt_sha256=sha256(prompt_ids) if prompt_ids else None, tokens=tokens,
+                           prompt_sha256=sha256(prompt_ids), tokens=tokens,
                            logprobs=logprobs, top=top, finish_reason=finish, text=text[:300],
                            elapsed_s=round(time.perf_counter() - t0, 3))
             except Exception as e:  # report, keep going (unless the server cannot give logprobs at all)
@@ -204,7 +206,7 @@ def compare_runs(rows_a, rows_b, tie):
     """Per-prompt results, the summary, and what was left out, for two runs' rows (meta lines dropped)."""
     by_b = {r["id"]: r for r in rows_b if "id" in r}
     results, dlps = [], []
-    excluded = {"missing": [], "errors": [], "non_finite": [], "prompt_mismatch": []}
+    excluded = {"missing": [], "errors": [], "non_finite": [], "prompt_unverified": [], "prompt_mismatch": []}
     for ra in (r for r in rows_a if "id" in r):
         rb = by_b.get(ra["id"])
         if rb is None:
@@ -213,7 +215,9 @@ def compare_runs(rows_a, rows_b, tie):
             excluded["errors"].append(ra["id"])
         elif not (finite_row(ra) and finite_row(rb)):   # e.g. NaN written by an older run
             excluded["non_finite"].append(ra["id"])
-        elif ra.get("prompt_sha256") and rb.get("prompt_sha256") and ra["prompt_sha256"] != rb["prompt_sha256"]:
+        elif not (ra.get("prompt_sha256") and rb.get("prompt_sha256")):   # fail closed: no evidence of one prompt
+            excluded["prompt_unverified"].append(ra["id"])
+        elif ra["prompt_sha256"] != rb["prompt_sha256"]:
             excluded["prompt_mismatch"].append(ra["id"])
         else:
             res, dlp = compare_pair(ra, rb, tie)
@@ -275,7 +279,8 @@ def describe(s, excluded):
     ex = {k: len(v) for k, v in excluded.items()}
     where = s["max_dlp_where"]
     return [f"compared {s['prompts']} prompts; excluded {sum(ex.values())} (missing {ex['missing']}, errors "
-            f"{ex['errors']}, non-finite {ex['non_finite']}, prompt mismatch {ex['prompt_mismatch']})",
+            f"{ex['errors']}, non-finite {ex['non_finite']}, prompt unverified {ex['prompt_unverified']}, "
+            f"prompt mismatch {ex['prompt_mismatch']})",
             f"exact match {s['exact']}/{s['prompts']}; first divergence median {fmt(s['first_divergence_median'], 'g')}, "
             f"min {fmt(s['first_divergence_min'], 'd')}; agreement before divergence {fmt(s['agreement_mean'], '.3f')} "
             "(mean share of the longer output)",
