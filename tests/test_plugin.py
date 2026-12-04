@@ -1,7 +1,9 @@
 """Packaging and registration: the entry point vLLM discovers, the hand-written checkout metadata and
-the vLLM version guard. The register() tests need vLLM; the rest are stdlib only."""
+the vLLM version guard. Most register() tests need vLLM; the rest need only the plugin's own imports."""
 import logging
+import sys
 import tomllib
+import types
 from importlib.metadata import PathDistribution, entry_points
 from pathlib import Path
 
@@ -48,9 +50,12 @@ def test_rejects_other_vllm(version):
 @pytest.fixture
 def plugin_log(caplog):
     """Records of the plugin's logger. It sits under vLLM's logger, which does not propagate to the root
-    logger where caplog listens, so caplog's handler is attached to it directly. Import vLLM first: its
-    logging setup resets the handlers of the loggers under "vllm"."""
-    pytest.importorskip("vllm", reason="needs vLLM (Aurora frameworks module)")
+    logger where caplog listens, so caplog's handler is attached to it directly. vLLM, if installed, is
+    imported first: its logging setup resets the handlers of the loggers under "vllm"."""
+    try:
+        import vllm  # noqa: F401
+    except ImportError:
+        pass
     caplog.set_level(logging.INFO, logger=vllm_ergo_xpu.logger.name)
     vllm_ergo_xpu.logger.addHandler(caplog.handler)
     yield caplog
@@ -58,7 +63,7 @@ def plugin_log(caplog):
 
 
 def test_register_logs_versions_and_warns_off_range(plugin_log, monkeypatch):
-    import vllm
+    vllm = pytest.importorskip("vllm", reason="needs vLLM (Aurora frameworks module)")
 
     # Pin both versions: the installed vLLM may itself be unsupported (and then rightly warns).
     monkeypatch.setattr(vllm, "__version__", "0.26.1.dev0+g568afb3a1.d20260803")
@@ -71,6 +76,17 @@ def test_register_logs_versions_and_warns_off_range(plugin_log, monkeypatch):
     vllm_ergo_xpu.register()  # warns, does not raise
     (warning,) = {r.getMessage() for r in plugin_log.records if r.levelno == logging.WARNING}
     assert "vLLM 0.27.0" in warning and vllm_ergo_xpu.SUPPORTED_VLLM in warning
+
+
+def test_version_warning_comes_before_any_vllm_api_import(plugin_log, monkeypatch):
+    """A vLLM too different for the plugin's imports must still get the version warning first."""
+    incompatible = types.ModuleType("vllm")  # a vLLM 0.27.0 without the APIs the plugin imports
+    incompatible.__version__ = "0.27.0"
+    monkeypatch.setitem(sys.modules, "vllm", incompatible)
+    with pytest.raises(ImportError):
+        vllm_ergo_xpu.register()
+    (warning,) = {r.getMessage() for r in plugin_log.records if r.levelno == logging.WARNING}
+    assert "vLLM 0.27.0" in warning
 
 
 def test_register_is_idempotent():

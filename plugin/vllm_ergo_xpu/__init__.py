@@ -50,15 +50,17 @@ def _register_chat() -> None:
 def register() -> None:
     """Entry point `vllm.general_plugins: ergo_xpu`. vLLM calls it in every process; idempotent."""
     import vllm
+
+    # Before any vLLM API import: an incompatible vLLM may fail one, and should still get this warning.
+    if not supports_vllm(vllm.__version__):
+        logger.warning(
+            "vllm-ergo-xpu %s supports vLLM %s, but this is vLLM %s. The plugin uses internal vLLM APIs, "
+            "so expect import or runtime errors.", __version__, SUPPORTED_VLLM, vllm.__version__)
     from transformers import AutoConfig
     from vllm import ModelRegistry
 
     from .config import ErgoConfig
 
-    if not supports_vllm(vllm.__version__):
-        logger.warning(
-            "vllm-ergo-xpu %s supports vLLM %s, but this is vLLM %s. The plugin uses internal vLLM APIs, "
-            "so expect import or runtime errors.", __version__, SUPPORTED_VLLM, vllm.__version__)
     AutoConfig.register("ergo", ErgoConfig, exist_ok=True)
     try:
         from vllm.transformers_utils.config import _CONFIG_REGISTRY
