@@ -5,22 +5,42 @@
 #PBS -q debug
 #PBS -N ergo_serve
 #PBS -j oe
-# End-to-end serving check for agent harnesses (issues #2, #3, #7, #15, #17).
+# End-to-end serving check for agent harnesses (issues #2, #3, #6, #7, #15, #17).
 # Submit from the repo root:
 #   qsub -A <project> -v VARIANTS="eager graphs graphs_fp8kv",TESTS=1,AGENTS=1 scripts/pbs_serve_probe.sh
+#   qsub -A <project> -v VARIANTS=quality,AGENTS=0 scripts/pbs_serve_probe.sh   # needles, numerics: BF16 vs FP8 KV
+#   qsub -A <project> -v VARIANTS=hfref,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh   # vLLM vs transformers' Ergo
 # Per variant: `vllm serve` (scripts/serve_ergo.sh) -> per-protocol probe (scripts/probe_api.py)
 # -> ExaForge tool-call smoke -> [headless agents, first variant only, AGENTS=1] -> ExaForge
 # shared-prefix load test (BENCH_LEVELS) -> long-context KV probe (scripts/kv_probe.py,
-# KV_LEN x KV_LEVELS) -> /metrics snapshot. A variant whose server dies is skipped.
+# KV_LEN x KV_LEVELS) -> prefill TTFT -> quality run and comparison -> needle grid (scripts/needle_probe.py,
+# scripts/quality_probe.py) -> /metrics snapshot; each variant runs its STEPS of these. A variant whose
+# server dies is skipped.
 # Variants: eager | fp8kv (--kv-cache-dtype fp8) | graphs (XPU decode graphs) |
 #   graphs_long (graphs + one ~22K-token request: the long-context hang repro) | graphs_fp8kv |
 #   graphs_cc (graphs + concurrent 22K requests + Claude Code, request logging on) | eager_conc |
 #   eager_cap / fp8_cap (KV capacity: KV_CAP_LEVELS contexts held resident, KV_MAX_TOKENS each) |
-#   installed (serve with a pip-installed plugin from ERGO_VENV, default ~/.venvs/ergo-plugin).
+#   installed (serve with a pip-installed plugin from ERGO_VENV, default ~/.venvs/ergo-plugin) |
+#   quality_bf16 / quality_fp8 (#7, #17, #6: prefill TTFT at PREFILL_LENS, the quality run, then the needle
+#   grid NEEDLE_LENGTHS x NEEDLE_DEPTHS; ERGO_MAX_MODEL_LEN defaults to 131072) | quality_torch (the quality
+#   run on the torch path, ERGO_TRITON=0) | quality (= quality_bf16 quality_fp8: 35-45 min; pass AGENTS=0) |
+#   needle_long (the needle grid alone at ERGO_MAX_MODEL_LEN, default Ergo's full 1048576; e.g.
+#   NEEDLE_LENGTHS=256k,512k,1000k NEEDLE_DEPTHS=0.5 NEEDLE_TIMEOUT=2700) |
+#   hfref_bf16 / hfref_fp32head (#6: before any server starts, transformers' Ergo runs the real checkpoint on tile 0
+#   alone, scripts/hf_reference_logits.py with HFREF_PYTHON (default the ergo-ref venv), ~10-15 min, at most
+#   HFREF_TIMEOUT 1500 s. Then each server's prompt logprobs for the same token ids are compared with it: top-1
+#   agreement and |dlogprob| per prompt. hfref_fp32head serves FP32 logits, --hf-overrides '{"head_dtype":"float32"}';
+#   HFREF_REFERENCE=<an earlier job's hfref/hf_ref.json> skips the reference step) |
+#   hfref (= hfref_bf16 hfref_fp32head: ~35 min; pass TESTS=0 AGENTS=0).
+#   A quality variant compares its run with the baseline run QUALITY_BASE (default: this job's
+#   quality_bf16), which runs twice for the run-to-run noise floor unless QUALITY_NOISE=0.
 # Results: logs/serve/<jobid>/<variant>/ (summary.txt at the top level first).
 # Exit status: 1 if the tests failed, a variant's server died or stopped answering during any step, a
-# probe step (API probe, ExaForge smoke or bench, KV probe) exited non-zero, or a variant is unknown (all
-# listed at the end of summary.txt); the agents' exit codes are only recorded. PORT (8000) is the port.
+# probe step (API probe, ExaForge smoke or bench, KV probe, needle or quality probe, hfref comparison) exited
+# non-zero, the transformers reference failed, a quality comparison had nothing to compare, or a variant is unknown
+# (all listed at the end of summary.txt);
+# the agents' exit codes are only recorded, and so are failed needles and DRIFT verdicts (findings, not
+# broken steps). PORT (8000) is the port.
 REPO=${PBS_O_WORKDIR:-${0:A:h:h}}
 cd $REPO
 OUT=$REPO/logs/serve/${PBS_JOBID%%.*}
@@ -50,10 +70,10 @@ fi
 
 has_step() { [[ " ${STEPS} " == *" $1 "* ]]; }
 
-run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, EXTRA and STEPS
-  local v=$1 V=$OUT/$1; mkdir -p $V
-  step "[$v] vllm serve (ERGO_GRAPHS=$ERGO_GRAPHS ${EXTRA[*]})"
-  PORT=$PORT setsid scripts/serve_ergo.sh $EXTRA > $V/serve.log 2>&1 &
+run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, VENV (the server's own env settings), EXTRA and STEPS
+  local v=$1 V=$OUT/$1 desc=(ERGO_GRAPHS=$ERGO_GRAPHS $VENV $EXTRA); mkdir -p $V
+  step "[$v] vllm serve (${desc[*]})"
+  PORT=$PORT setsid env $VENV scripts/serve_ergo.sh $EXTRA > $V/serve.log 2>&1 &
   SPID=$!   # session and process-group leader: stop_server kills the whole group
   local t0=$SECONDS
   until curl -sf localhost:$PORT/health >/dev/null 2>&1; do
@@ -127,6 +147,35 @@ run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, EXTRA and STEPS
   cat $V/kv_probe.jsonl 2>/dev/null | cut -c1-200 >> $S
   after_step $v kv_probe $rc || return 1
   fi
+  if has_step prefill; then   # TTFT at bench.py's prefill lengths (#7), through the server: one request each
+    step "[$v] prefill TTFT (needle_probe at ${PREFILL_LENS:-2048,8192,16000} tokens)"
+    timeout 900 python3 scripts/needle_probe.py http://localhost:$PORT --lengths ${PREFILL_LENS:-2048,8192,16000} \
+        --depths 0.5 --seed ${NEEDLE_SEED:-1} --out $V/prefill.jsonl > $V/prefill.log 2>&1
+    rc=$?
+    grep -v '^#' $V/prefill.log | tail -n 8 | cut -c1-160 >> $S
+    after_step $v "prefill TTFT" $rc || return 1
+  fi
+  # before the needle grid: should a 128K-token request take the server down, the comparison data is saved
+  if has_step quality; then quality_steps $v $V || return 1; fi
+  if has_step needle; then    # long-context retrieval (#7, #17): lengths x depths, one request at a time
+    step "[$v] needle grid (${NEEDLE_LENGTHS:-8k,32k,128k} tokens x depths ${NEEDLE_DEPTHS:-0.1,0.5,0.9})"
+    timeout ${NEEDLE_TIMEOUT:-1200} python3 scripts/needle_probe.py http://localhost:$PORT \
+        --lengths ${NEEDLE_LENGTHS:-8k,32k,128k} --depths ${NEEDLE_DEPTHS:-0.1,0.5,0.9} --seed ${NEEDLE_SEED:-1} \
+        --out $V/needle.jsonl > $V/needle.log 2>&1
+    rc=$?
+    grep -v '^#' $V/needle.log | tail -n 30 | cut -c1-160 >> $S
+    after_step $v "needle probe" $rc || return 1
+  fi
+
+  if has_step hfref; then   # this server's prompt logprobs for the reference's token ids vs transformers' (#6)
+    step "[$v] hfref: prompt logprobs vs the transformers reference ${HFREF:t}"
+    timeout ${HFREF_COMPARE_TIMEOUT:-600} python3 scripts/hf_reference_logits.py --reference $HFREF \
+        --endpoint http://localhost:$PORT --out $V/hf_vs_vllm.json > $V/hf_vs_vllm.log 2>&1
+    rc=$?
+    grep -v '^wrote' $V/hf_vs_vllm.log | tail -n 12 | sed "s/^/[$v] /" | cut -c1-200 >> $S
+    tail -n 1 $V/hf_vs_vllm.log | cut -c1-200 >> $S
+    after_step $v "hfref comparison" $rc || return 1
+  fi
 
   curl -sf -m 10 localhost:$PORT/metrics > $V/metrics.txt || fail "[$v] /metrics (curl exit $?)"
   grep -E "^vllm:(prefix_cache_(hits|queries)_total|num_preemptions_total)" $V/metrics.txt >> $S
@@ -140,6 +189,57 @@ after_step() {  # $1 = variant, $2 = step, $3 = its exit code. Counts a non-zero
   fail "[$1] SERVER DIED during $2 (see $1/serve.log)"
   stop_server
   return 1
+}
+
+quality_steps() {  # $1 = variant, $2 = its dir. The quality run, then: on the baseline (this job's quality_bf16,
+                   # unless QUALITY_BASE names a run), a rerun and run-vs-rerun, the noise floor; elsewhere,
+                   # baseline vs this run (with that floor when the baseline has one). 1 if the server died.
+  local v=$1 V=$2 base=${QUALITY_BASE:-$OUT/quality_bf16/quality.jsonl}
+  quality_run $v $V quality || return 1
+  if [[ -z $QUALITY_BASE && $v == quality_bf16 ]]; then
+    [[ ${QUALITY_NOISE:-1} == 1 ]] || return 0
+    quality_run $v $V quality_rerun || return 1
+    quality_compare $v $V/quality_noise.txt $V/quality.jsonl $V/quality_rerun.jsonl
+  elif [[ -f $base ]]; then
+    local noise=(); [[ -f ${base:h}/quality_rerun.jsonl ]] && noise=(--noise ${base:h}/quality_rerun.jsonl)
+    quality_compare $v $V/quality_compare.txt $base $V/quality.jsonl $noise
+  else
+    echo "[$v] no quality baseline to compare with: $base is missing (set QUALITY_BASE)" | tee -a $S
+  fi
+}
+
+quality_run() {  # $1 = variant, $2 = its dir, $3 = the run's name (its .jsonl and .log); 1 if the server died
+  step "[$1] quality run $3 (scripts/data/quality_prompts.jsonl, ${QUALITY_MAX_TOKENS:-128} greedy tokens each)"
+  timeout ${QUALITY_TIMEOUT:-1200} python3 scripts/quality_probe.py run http://localhost:$PORT --label $1${3#quality} \
+      --max-tokens ${QUALITY_MAX_TOKENS:-128} --out $2/$3.jsonl > $2/$3.log 2>&1
+  local rc=$?
+  tail -n 1 $2/$3.log | cut -c1-200 >> $S
+  after_step $1 "quality run $3" $rc
+}
+
+quality_compare() {  # $1 = variant, $2 = report file, then quality_probe.py compare's arguments. Counts only a
+                     # broken comparison (exit 1: nothing comparable); a DRIFT verdict is a finding, not a failure.
+  local v=$1 f=$2; shift 2
+  step "[$v] quality compare A=${1:h:t}/${1:t} B=${2:h:t}/${2:t} -> ${f:t}"
+  python3 scripts/quality_probe.py compare "$@" --json ${f:r}.json > $f 2>&1
+  local rc=$?
+  grep -E '^(WARNING|compared|exact match|\|dlogprob\||divergences|noise floor|verdict)' $f | cut -c1-240 >> $S
+  (( rc )) && fail "[$v] quality compare ${f:t} (exit $rc)"
+  return 0
+}
+
+hfref_reference() {  # once, before any server starts: transformers' Ergo on tile 0 with nothing else on the node
+                     # (#6), writing $HFREF; read-bound, ~10-15 min. On failure the hfref servers are skipped.
+  mkdir -p $OUT/hfref
+  step "hfref: transformers reference on tile 0, before any server (timeout ${HFREF_TIMEOUT:-1500} s)"
+  timeout ${HFREF_TIMEOUT:-1500} env ZE_AFFINITY_MASK=0 ${HFREF_PYTHON:-$HOME/.venvs/ergo-ref/bin/python} \
+      scripts/hf_reference_logits.py --top-k ${HFREF_TOP_K:-5} --out $HFREF > $OUT/hfref/hf_ref.log 2>&1
+  local rc=$?
+  grep -E "^(embeddings|layer 63|total|wrote)" $OUT/hfref/hf_ref.log | cut -c1-200 >> $S
+  if (( rc )) || [[ ! -s $HFREF ]]; then
+    fail "hfref reference (exit $rc, see hfref/hf_ref.log)"
+    rm -f $HFREF
+  fi
 }
 
 server_is_ours() {  # every process listening on $PORT is in the session that setsid made for our server
@@ -214,8 +314,23 @@ run_agents() {  # $1 = variant dir
 }
 
 VARIANTS=(${=VARIANTS:-eager})
+VARIANTS=(${VARIANTS/#%quality/quality_bf16 quality_fp8}); VARIANTS=(${=VARIANTS})   # the `quality` pair
+VARIANTS=(${VARIANTS/#%hfref/hfref_bf16 hfref_fp32head}); VARIANTS=(${=VARIANTS})   # the `hfref` pair
+VARIANTS=(${VARIANTS/#%headbench/bench_bf16head bench_fp32head}); VARIANTS=(${=VARIANTS})   # the `headbench` pair
+HFREF=${HFREF_REFERENCE:-$OUT/hfref/hf_ref.json}   # the transformers reference: this job's, or an earlier job's
+if (( ${VARIANTS[(I)hfref*]} )); then   # before any server: the reference needs a tile to itself
+  if [[ -z $HFREF_REFERENCE ]]; then
+    hfref_reference
+  elif [[ -s $HFREF ]]; then
+    echo "hfref: the transformers reference is $HFREF (HFREF_REFERENCE)" | tee -a $S
+  else
+    fail "hfref: HFREF_REFERENCE=$HFREF is missing or empty"
+  fi
+fi
 for v in $VARIANTS; do
   unset ERGO_PYTHON   # only the `installed` variant sets it
+  VENV=()             # env settings for this variant's server only (env(1) assignments)
+  QLEN=ERGO_MAX_MODEL_LEN=${ERGO_MAX_MODEL_LEN:-131072}   # the quality variants' default: 128K needles fit
   case $v in
     eager)        ERGO_GRAPHS=0; EXTRA=(); STEPS="probe kv";;
     fp8kv)        ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;
@@ -229,8 +344,23 @@ for v in $VARIANTS; do
     installed)    ERGO_GRAPHS=0; EXTRA=(); STEPS="probe"   # pip-installed plugin, no PYTHONPATH
                   export ERGO_PYTHON=${ERGO_VENV:-$HOME/.venvs/ergo-plugin}/bin/python;;
     graphs_fp8kv) ERGO_GRAPHS=1; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;
+    quality_bf16) ERGO_GRAPHS=0; EXTRA=(); STEPS="prefill needle quality"; VENV=($QLEN);;   # also the baseline
+    quality_fp8)  ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8); STEPS="prefill needle quality"; VENV=($QLEN);;
+    quality_torch) ERGO_GRAPHS=0; EXTRA=(); STEPS="quality"; VENV=($QLEN ERGO_TRITON=0);;  # Triton vs torch ops
+    needle_long)  ERGO_GRAPHS=0; EXTRA=(); STEPS="needle"   # largest single context (#7): Ergo's full 1M
+                  VENV=(ERGO_MAX_MODEL_LEN=${ERGO_MAX_MODEL_LEN:-1048576});;   # e.g. NEEDLE_LENGTHS=256k,512k,1000k
+    hfref_bf16)   ERGO_GRAPHS=0; EXTRA=(); STEPS="hfref";;   # #6: vs transformers' Ergo, the plugin's BF16 logits
+    hfref_fp32head) ERGO_GRAPHS=0; EXTRA=(--hf-overrides '{"head_dtype":"float32"}'); STEPS="hfref";;   # FP32 logits
+    # What FP32 logits cost in decode and prefill: the same serving bench with BF16 and with FP32 logits
+    # (VARIANTS=headbench runs both; BENCH_LEVELS as for `graphs`).
+    bench_bf16head) ERGO_GRAPHS=0; EXTRA=(); STEPS="bench";;
+    bench_fp32head) ERGO_GRAPHS=0; EXTRA=(--hf-overrides '{"head_dtype":"float32"}'); STEPS="bench";;
     *) fail "unknown variant $v"; continue;;
   esac
+  if [[ $STEPS == hfref && ! -s $HFREF ]]; then
+    echo "[$v] skipped: no transformers reference" | tee -a $S
+    continue
+  fi
   export ERGO_GRAPHS
   run_variant $v
 done

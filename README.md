@@ -349,6 +349,58 @@ variant only), the load test and the KV probe. Results go to `logs/serve/<jobid>
 exits 1 if the tests failed, a server died or stopped answering during any step, or a probe (API, smoke, bench, KV)
 exited non-zero. The variant `installed` serves a pip-installed plugin from `ERGO_VENV`.
 
+### Validation: long context and numerics (#7, #17, #6)
+
+Two stdlib-only probes. Every request carries its own `cache_salt`, so none reads the prefix cache: a TTFT is a full
+prefill, and a rerun on the same server is a real rerun.
+
+- **`scripts/needle_probe.py <url>`** runs needle-in-a-haystack over prompt lengths (`--lengths 8k,32k,128k`,
+  k = 1000) × needle depths (`--depths 0.1,0.5,0.9`). A random 6-digit code, tied to a random name, hides in filler
+  that differs per request, and the question at the end asks for it. Requests are streamed chat completions with
+  thinking off, one at a time; the answer is read from `content`. Prompts are sized with the server's `/tokenize`.
+  Lengths beyond its `max_model_len` (from `/v1/models`) are skipped with a note. Each row records target and actual
+  tokens (`usage`), pass/fail with the answer, TTFT and total time. It exits 1 only on failed requests
+  (`--require-pass`: also on wrong answers).
+- **`scripts/quality_probe.py run <url> --out A.jsonl`** decodes the fixed set `scripts/data/quality_prompts.jsonl`
+  greedily (128 tokens, thinking off) and saves token ids, logprobs and the top-5 alternatives. The set has 24
+  prompts: code, math, prose, tool calls, and four of 2.5K–7.8K tokens.
+  **`compare A.jsonl B.jsonl [--noise A2.jsonl]`** gives the first divergence and the agreement before it, the
+  exact-match rate, mean/p99/max |Δlogprob| on the shared prefix, each flip's swing, and a verdict (`CONSISTENT` or
+  `DRIFT`). Greedy decoding here is not reproducible run to run, so `--noise` (A's configuration, run again) makes
+  the limits relative to that noise floor.
+
+**On a node:** `qsub -A <project> -v VARIANTS=quality,AGENTS=0 scripts/pbs_serve_probe.sh` (35–45 min). It serves
+BF16 KV, then FP8 KV, both at 131072 tokens. On each server it runs:
+- TTFT rows at `bench.py`'s prefill lengths, 2K/8K/16K (`PREFILL_LENS`). `bench.py` loads the model in-process, so
+  it can't run next to a server.
+- The quality run. BF16 runs it twice, to measure the noise floor.
+- The needle grid (`NEEDLE_LENGTHS`, `NEEDLE_DEPTHS`).
+
+FP8 is then compared with BF16. The `quality_torch` variant compares the torch path (`ERGO_TRITON=0`) with
+`QUALITY_BASE`, a `quality.jsonl` from an earlier job. Wrong needles and `DRIFT` verdicts go to `summary.txt` without
+failing the job; failed requests fail it.
+
+**First node run** (job 9159870; details in `docs/JOURNAL.md`):
+- Needles 9/9 at up to 128K in both BF16 and FP8 KV.
+- FP8 vs BF16: CONSISTENT. Mean |Δlogprob| 0.0173, against a BF16 run-to-run floor of 0.0135.
+- The floor itself is high for greedy decoding: only 9/22 outputs identical between two BF16 runs.
+- NaN logprobs in 2/24 prompts of the first BF16 run, not reproducible on rerun (#6).
+
+The verdict's limits are still the provisional ones (mean |Δlogprob| ≤ max(0.05, 2× the floor), and no more wide flips
+than 2× the floor's), until that noise is understood.
+
+**Against transformers' Ergo** (#6): `qsub -A <project> -v VARIANTS=hfref,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh`
+(~35 min).
+- Before any server starts, `scripts/hf_reference_logits.py` runs the real checkpoint through transformers' own Ergo
+  modules, one layer at a time on tile 0. It uses the `~/.venvs/ergo-ref` venv (transformers 5.26.0; recipe in
+  `tests/reference/test_hf_forward.py`).
+- Then two servers get the same token ids as prompt-logprob requests: one with the plugin's BF16 logits, one with FP32
+  logits (`--hf-overrides '{"head_dtype":"float32"}'`).
+- `summary.txt` gives top-1 agreement and |Δlogprob| per prompt and overall.
+
+`docs/reference_audit.md` lists every difference between the two implementations, and the CPU tests that cover each
+(`tests/reference/`).
+
 ## Gotchas
 
 - The `vllm_env` conda env under `FRAME-IDP/.../miniforge3/envs` is empty. Use `module load frameworks` (2026.1.0: vLLM

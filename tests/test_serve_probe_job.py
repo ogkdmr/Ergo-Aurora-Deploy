@@ -2,6 +2,7 @@
 the checks passed (Copilot on PR #18). Needs the Aurora module environment (the job sources
 scripts/env.sh); skipped elsewhere. `sleep` is stubbed for speed. `pkill` is the real one: the job may
 only sweep the session of the server it started, which the foreign-server test checks."""
+import json
 import os
 import shutil
 import socket
@@ -38,6 +39,91 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+"""
+# Enough of a vLLM for the real needle and quality probes, on the port in argv[1]: /v1/models (max_model_len from
+# ERGO_MAX_MODEL_LEN, as serve_ergo.sh would pass it), /tokenize (a token per word), streamed chat that answers
+# the needle, and greedy chat with logprobs. Given `fp8` among its args (the variant's --kv-cache-dtype fp8),
+# its logprobs are 0.01 lower and it takes the runner-up from token 5 on: a near-tie flip, as FP8 KV might.
+# /v1/completions answers prompt_logprobs: every prompt token at logprob -0.1 (-0.105 given --hf-overrides, as an FP32
+# head would shift it), and HTTP 400 for a NaN (as vLLM, job 9159870) for prompts starting with $FAKE_NAN_TOKEN.
+FAKE_ERGO = """\
+import json, os, re, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+FP8 = "fp8" in sys.argv[2:]
+LP = -0.105 if "--hf-overrides" in sys.argv[2:] else -0.1
+class Handler(BaseHTTPRequestHandler):
+    def send(self, obj, ctype="application/json"):
+        body = (obj if isinstance(obj, str) else json.dumps(obj)).encode()
+        self.send_response(200)
+        self.send_header("content-type", ctype)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path == "/v1/models":
+            return self.send({"data": [{"id": "ergo", "max_model_len": int(os.environ["ERGO_MAX_MODEL_LEN"])}]})
+        self.send("vllm:num_preemptions_total 0\\n", "text/plain")
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        if self.path == "/v1/completions":
+            ids = body["prompt"]
+            if str(ids[0]) == os.environ.get("FAKE_NAN_TOKEN"):
+                msg = json.dumps({"error": {"message": "Out of range float values are not JSON compliant: nan",
+                                            "code": 400}}).encode()
+                self.send_response(400)
+                self.send_header("content-length", str(len(msg)))
+                self.end_headers()
+                return self.wfile.write(msg)
+            plp = [None] + [{str(t): {"logprob": LP, "rank": 1, "decoded_token": "x"},
+                             str(t + 1): {"logprob": LP - 1, "rank": 2, "decoded_token": "y"}} for t in ids[1:]]
+            return self.send({"choices": [{"index": 0, "text": "", "prompt_logprobs": plp}]})
+        text = " ".join(m.get("content") or "" for m in body["messages"])
+        n = 10 + len(text.split())
+        if self.path == "/tokenize":
+            return self.send({"count": n, "tokens": [], "max_model_len": 0})
+        if body.get("stream"):
+            code = (re.findall(r"is (\\d{6})\\.", text) or ["000000"])[0]
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+            for ev in ({"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]},
+                       {"choices": [{"index": 0, "delta": {"content": code}, "finish_reason": "stop"}]},
+                       {"choices": [], "usage": {"prompt_tokens": n, "completion_tokens": 1}}):
+                self.wfile.write(f"data: {json.dumps(ev)}\\n\\n".encode())
+            return self.wfile.write(b"data: [DONE]\\n\\n")
+        seed, content, ids = len(text) % 97, [], []
+        for i in range(body["max_tokens"]):
+            t = (seed + 7 * i) % 900 + 10
+            chosen, other = (t + 1, t) if FP8 and i >= 5 else (t, t + 1)
+            lp = -0.11 if FP8 else -0.1
+            content.append({"token": f"token_id:{chosen}", "logprob": lp, "top_logprobs": [
+                {"token": f"token_id:{chosen}", "logprob": lp}, {"token": f"token_id:{other}", "logprob": lp - 0.2}]})
+            ids.append(chosen)
+        self.send({"prompt_token_ids": [seed], "usage": {"prompt_tokens": n}, "choices": [{"index": 0,
+                   "message": {"content": "x"}, "logprobs": {"content": content}, "token_ids": ids,
+                   "finish_reason": "length"}]})
+    def log_message(self, *args):
+        pass
+ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+"""
+# hf_reference_logits.py's reference step as the job runs it (`$HFREF_PYTHON scripts/hf_reference_logits.py ... --out
+# X`): writes a reference for two prompts at logprob -0.11 per token, and records its tile mask and whether a server
+# had started (the fake server's start log) to $FAKE_HFREF_SEEN.
+FAKE_HFREF = """\
+import json, os, sys
+out = sys.argv[sys.argv.index("--out") + 1]
+with open(os.environ["FAKE_HFREF_SEEN"], "w") as f:
+    json.dump({"argv": sys.argv[1:], "mask": os.environ.get("ZE_AFFINITY_MASK"),
+               "server_started": os.path.exists(os.environ["FAKE_STARTS"])}, f)
+if os.environ.get("FAKE_HFREF_FAIL"):
+    sys.exit(1)
+prompts = []
+for ids in ([7, 11, 13, 17, 19], [23, 29, 31]):
+    pos = [{"next": t, "next_logprob": -0.11, "top": [[t, -0.11], [t + 1, -1.11]]} for t in ids[1:]]
+    prompts.append({"text": f"prompt {ids[0]}", "token_ids": ids, "reference": pos})
+with open(out, "w") as f:
+    json.dump({"meta": {"top_k": 2}, "prompts": prompts}, f)
+print("wrote", out)
 """
 # A server's worker that left its process group but not its session (argv[1]: where to write its pid).
 STRAGGLER = """\
@@ -88,7 +174,8 @@ class Job:
         self.bin.mkdir()
         self.script(self.bin / "sleep", "#!/bin/sh\n")
         self.script(tmp / "exaforge" / "scripts" / "vllm_probe.py", "import sys\nsys.exit(0)\n")
-        self.env = {k: v for k, v in os.environ.items() if k not in ("ERGO_PYTHON", "PYTHONPATH", "VLLM_PLUGINS")}
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ("ERGO_PYTHON", "PYTHONPATH", "VLLM_PLUGINS", "ERGO_MAX_MODEL_LEN", "ERGO_TRITON")}
         self.env.update(PATH=f"{self.bin}:{os.environ['PATH']}", PBS_O_WORKDIR=str(self.repo), PBS_JOBID="1.test",
                         VARIANTS="installed", TESTS="0", AGENTS="0", EXAFORGE=str(tmp / "exaforge"))
 
@@ -103,6 +190,14 @@ class Job:
 
     def healthy_server(self, mode=""):
         self.serve(f"exec python3 {self.tmp}/stub_server.py $PORT {mode}")
+
+    def fake_ergo(self):
+        """Serve FAKE_ERGO, and log each start's arguments and server-side env to `self.starts`."""
+        self.starts = self.tmp / "starts.txt"
+        (self.tmp / "fake_ergo.py").write_text(FAKE_ERGO)
+        self.serve(f'echo "args=[$*] len=${{ERGO_MAX_MODEL_LEN-unset}} triton=${{ERGO_TRITON-unset}}" >> {self.starts}\n'
+                   f'export ERGO_MAX_MODEL_LEN=${{ERGO_MAX_MODEL_LEN:-65536}}\n'
+                   f'exec python3 {self.tmp}/fake_ergo.py $PORT "$@"')
 
     def run(self, port=None, **env):
         r = subprocess.run(["zsh", str(self.repo / "scripts" / "pbs_serve_probe.sh")], capture_output=True,
@@ -235,3 +330,135 @@ def test_job_passes_when_every_check_passes(job):
     r = job.run()
     assert r.returncode == 0, r.summary
     assert "JOB DONE" in r.summary and "FAIL" not in r.summary
+
+
+QUICK = {"NEEDLE_LENGTHS": "1k,2k", "NEEDLE_DEPTHS": "0.5", "PREFILL_LENS": "500", "QUALITY_MAX_TOKENS": "8"}
+
+
+def test_quality_serves_bf16_then_fp8_kv_and_compares_them(job):
+    """VARIANTS=quality, with the real probes: a BF16-KV server, then an FP8-KV one, both at 131072 tokens. Each
+    runs the prefill rows, the quality run (BF16 twice: the noise floor) and the needle grid; FP8 is compared
+    with BF16, against that floor."""
+    job.fake_ergo()
+    r = job.run(VARIANTS="quality", **QUICK)
+    assert r.returncode == 0, r.summary
+    assert job.starts.read_text().splitlines() == ["args=[] len=131072 triton=unset",
+                                                   "args=[--kv-cache-dtype fp8] len=131072 triton=unset"]
+    out = job.repo / "logs" / "serve" / "1"
+    for v in ("quality_bf16", "quality_fp8"):
+        assert all((out / v / f).stat().st_size for f in ("prefill.jsonl", "needle.jsonl", "quality.jsonl"))
+    noise = (out / "quality_bf16" / "quality_noise.txt").read_text()
+    assert "exact match 24/24" in noise and "verdict: CONSISTENT" in noise   # the fake is deterministic
+    compare = (out / "quality_fp8" / "quality_compare.txt").read_text()
+    assert "noise floor (A vs" in compare and "24 near-tie flips" in compare and "verdict: CONSISTENT" in compare
+    assert json.loads((out / "quality_fp8" / "quality_compare.json").read_text())["summary"]["prompts"] == 24
+    s = r.summary
+    assert s.count("needle: 1/1 pass") == 2 and s.count("needle: 2/2 pass") == 2   # prefill row; the grid
+    assert "quality run quality_bf16: 24/24 prompts ok" in s and "quality run quality_bf16_rerun: 24/24" in s
+    assert "quality run quality_fp8: 24/24 prompts ok" in s and s.count("verdict: CONSISTENT") == 2
+    assert s.index("[quality_bf16] quality run quality ") < s.index("[quality_bf16] needle grid")
+    assert "JOB DONE" in s and "FAIL" not in s
+
+
+def test_quality_server_settings_stay_with_their_variant(job):
+    """The torch path and the 131072-token default go to the quality variant's server only; a length the
+    job sets wins. With no baseline in the job or QUALITY_BASE, the comparison is skipped with a note."""
+    job.fake_ergo()
+    job.script(job.repo / "scripts" / "probe_api.py", "print('PASS stub')\n")
+    job.script(job.repo / "scripts" / "kv_probe.py", "import sys\nsys.exit(0)\n")
+    r = job.run(VARIANTS="quality_torch eager", **QUICK)
+    assert r.returncode == 0, r.summary
+    assert "[quality_torch] no quality baseline to compare with" in r.summary
+    assert job.starts.read_text().splitlines() == ["args=[] len=131072 triton=0", "args=[] len=unset triton=unset"]
+    job.starts.unlink()
+    r = job.run(VARIANTS="quality_torch eager", ERGO_MAX_MODEL_LEN="65536", **QUICK)
+    assert r.returncode == 0, r.summary
+    assert job.starts.read_text().splitlines() == ["args=[] len=65536 triton=0", "args=[] len=65536 triton=unset"]
+
+
+def test_job_fails_when_a_quality_run_fails(job):
+    job.fake_ergo()
+    job.script(job.repo / "scripts" / "quality_probe.py", "import sys\nsys.exit(1 if sys.argv[1] == 'run' else 0)\n")
+    r = job.run(VARIANTS="quality_bf16", **QUICK)
+    assert r.returncode == 1, r.summary
+    assert "FAIL [quality_bf16] quality run quality (exit 1)" in r.summary
+    assert "needle: 2/2 pass" in r.summary   # the server is fine: the variant goes on
+
+
+def test_job_fails_when_a_quality_comparison_has_nothing_to_compare(job, tmp_path):
+    """QUALITY_BASE names a run whose every request failed: compare finds no prompt to compare and exits 1."""
+    base = tmp_path / "base.jsonl"
+    base.write_text(json.dumps({"meta": {"label": "broken"}}) + "\n" + json.dumps({"id": "code_sql", "error": "x"}))
+    job.fake_ergo()
+    r = job.run(VARIANTS="quality_fp8", QUALITY_BASE=str(base), **QUICK)
+    assert r.returncode == 1, r.summary
+    assert "verdict: NO DATA" in r.summary and "FAIL [quality_fp8] quality compare quality_compare.txt (exit 1)" in r.summary
+
+
+def hfref_job(job):
+    """The fake server, and FAKE_HFREF as the reference step: HFREF_PYTHON is a wrapper that drops the script path
+    (the job's `$HFREF_PYTHON scripts/hf_reference_logits.py ...`) and runs FAKE_HFREF; the comparison step still
+    runs the real script."""
+    job.fake_ergo()
+    job.script(job.tmp / "fake_hfref.py", FAKE_HFREF)
+    job.script(job.tmp / "hfref_python", f"#!/bin/sh\nshift\nexec python3 {job.tmp}/fake_hfref.py \"$@\"\n")
+    job.seen = job.tmp / "hfref_seen.json"
+    return {"HFREF_PYTHON": str(job.tmp / "hfref_python"), "FAKE_HFREF_SEEN": str(job.seen),
+            "FAKE_STARTS": str(job.starts)}
+
+
+def test_hfref_runs_the_reference_first_then_compares_each_server(job):
+    """VARIANTS=hfref: the transformers reference once, on tile 0 and before any server; then a BF16-logits server and
+    an FP32-logits one (--hf-overrides head_dtype float32), each compared with the reference, per prompt and overall."""
+    env = hfref_job(job)
+    r = job.run(VARIANTS="hfref", **env)
+    assert r.returncode == 0, r.summary
+    seen = json.loads(job.seen.read_text())
+    assert seen["mask"] == "0" and seen["server_started"] is False
+    assert seen["argv"][-2:] == ["--out", str(job.repo / "logs" / "serve" / "1" / "hfref" / "hf_ref.json")]
+    assert job.starts.read_text().splitlines() == ["args=[] len=unset triton=unset",
+                                                   'args=[--hf-overrides {"head_dtype":"float32"}] len=unset triton=unset']
+    s = r.summary
+    assert s.index("hfref: transformers reference on tile 0") < s.index("[hfref_bf16] vllm serve")
+    out = job.repo / "logs" / "serve" / "1"
+    for v, delta in (("hfref_bf16", 0.01), ("hfref_fp32head", 0.005)):
+        data = json.loads((out / v / "hf_vs_vllm.json").read_text())
+        assert data["overall"]["positions"] == 6 and data["overall"]["top1_agree"] == 1.0
+        assert abs(data["overall"]["next_mean"] - delta) < 1e-9 and abs(data["overall"]["next_max"] - delta) < 1e-9
+        rows = [line for line in s.splitlines() if line.startswith(f"[{v}] ")]
+        assert any(line.startswith(f"[{v}] prompt 7 ") and "100.0%" in line for line in rows), rows
+        assert any(line.startswith(f"[{v}] ALL ") and f"{delta:.4f}" in line for line in rows), rows
+    assert "JOB DONE" in s and "FAIL" not in s
+
+
+def test_hfref_skips_its_servers_when_the_reference_fails(job):
+    env = hfref_job(job)
+    r = job.run(VARIANTS="hfref", FAKE_HFREF_FAIL="1", **env)
+    assert r.returncode == 1, r.summary
+    assert "FAIL hfref reference (exit 1, see hfref/hf_ref.log)" in r.summary
+    assert "[hfref_bf16] skipped: no transformers reference" in r.summary
+    assert "[hfref_fp32head] skipped: no transformers reference" in r.summary
+    assert not job.starts.exists(), "a server started without a reference"
+
+
+def test_hfref_reuses_an_earlier_reference_and_reports_a_failed_request(job, tmp_path):
+    """HFREF_REFERENCE skips the reference step. A request the server answers with HTTP 400 (a NaN) fails the
+    comparison step, with the prompt's row saying why; the other prompt is still compared."""
+    env = hfref_job(job)
+    ref = tmp_path / "earlier_hf_ref.json"
+    subprocess.run(["python3", str(job.tmp / "fake_hfref.py"), "--out", str(ref)], check=True,
+                   env={**os.environ, "FAKE_HFREF_SEEN": str(tmp_path / "unused.json"), "FAKE_STARTS": "/nonexistent"})
+    r = job.run(VARIANTS="hfref_bf16", HFREF_REFERENCE=str(ref), FAKE_NAN_TOKEN="23", **env)
+    assert r.returncode == 1, r.summary
+    assert not job.seen.exists(), "the reference step ran despite HFREF_REFERENCE"
+    assert f"hfref: the transformers reference is {ref} (HFREF_REFERENCE)" in r.summary
+    assert "[hfref_bf16] prompt 23" in r.summary and "ERROR HTTP 400: Out of range float values" in r.summary
+    assert "1 of 2 requests failed" in r.summary and "FAIL [hfref_bf16] hfref comparison (exit 1)" in r.summary
+
+
+def test_hfref_fails_on_a_missing_reference_file(job, tmp_path):
+    env = hfref_job(job)
+    r = job.run(VARIANTS="hfref_fp32head", HFREF_REFERENCE=str(tmp_path / "none.json"), **env)
+    assert r.returncode == 1, r.summary
+    assert "is missing or empty" in r.summary and "[hfref_fp32head] skipped" in r.summary
+    assert not job.starts.exists()

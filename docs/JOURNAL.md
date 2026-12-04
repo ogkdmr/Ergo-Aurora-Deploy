@@ -248,6 +248,193 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
   - The 16 × (60K prefill + 2048 decode) work took 956 s, about the same as 1 node (911 s).
 - **Conclusion for long-horizon agents:** 2-node endpoints are far better per node than 1-node ones, beyond the ≈3× estimate in #16. Decode speed per sequence at 2 nodes still needs a measurement, the agent benchmark (#15).
 
+## 2026-12-04: 16 Ergo endpoints via Aegis, with a five-harness swarm over them (job 9159761)
+- **Setup:**
+  - `scripts/pbs_aegis_validate.sh` (branch `aegis-scale`, PR #19) on 16 `debug-scaling` nodes.
+  - ExaForge's `configs/aegis_configs/ergo_16.yaml` (ExaForge PR #30, which adds `stage_dirs`), Aegis e8704d5, and this repo's plugin from main.
+  - Then the probes on every endpoint at once, then ExaForge's toy swarm (`SWARM=1`): 64 tasks per harness, 32 agents at a time, all 16 endpoints as `BASE_URL`s.
+- **Staging:**
+  - 626.1 GB went to 16 nodes in 883.9 s; on 1 node it takes 832 s (job 9159562), so 16× the nodes cost 6% more.
+  - Per target: `/tmp` 442.8 s and `/dev/shm` 439.9 s, one broadcast after the other at 0.66 GiB/s.
+  - 575 GB of RAM was left per node.
+- **Serving:**
+  - All 16 instances were healthy about 150 s after staging.
+  - `probe_api.py` (chat, `/v1/responses` and `/v1/messages`, 12 checks) and ExaForge's `smoke --expect-reasoning`: 0 failures on 16 endpoints.
+  - The vLLM logs show no errors, and every request returned 200.
+- **Swarm:** Pi and Hermes 64/64, OpenClaude 63/64, Claude Code 60/64, Codex 57/64. Median task time was 18–34 s. Every quarantined task traces to the model or the harness:
+  - **Tool skipped:** 5 one-turn answers (Claude Code and OpenClaude) never ran the Bash tool; four reversed the word wrongly, and the fifth is the leaked call below.
+  - **Leaked tool call (OpenClaude):** one call's arguments came back as text.
+  - **Missing answers (Codex):** two tasks ran the tool, then ended without a final message. That and the leaked call are #20, which looks into the `ergo` parser or the model's control tokens.
+  - **Codex start-up (ExaForge#29):** Codex's first wave of 32 simultaneous starts all failed, 17 by a Rust panic within 2 s and 15 by hanging with no output for 300 s. Most retries passed.
+- **The script's verdict** now counts wrong answers apart from failed tasks; `SWARM_STRICT=1` keeps the strict rule.
+- **What it settles:**
+  - ExaForge #18 (staging at 1 and 16 nodes) and #19 (16 endpoints via Aegis, probes on all, OpenClaude end to end) meet their acceptance.
+  - #8's "N independent replicas" is covered by Aegis, now at 16 nodes. The router is ExaForge's sticky, KV-aware scheduler.
+- **Next:**
+  - Concurrent staging (Aegis branch `concurrent-staging`, `stage_streams`) for #9;
+  - #20;
+  - the quality and long-context probes (#7, #17).
+
+## 2026-12-04: needle and numerical-agreement probes (#7, #17, #6; branch `quality-probes`)
+- **Why:** FP8 KV doubles capacity (job 9159060), but nothing has checked that it keeps long-context retrieval or the model's numbers. #7 also still wants needles at 32K/128K and the 16K prefill row.
+- **`scripts/needle_probe.py`** (stdlib): a grid of prompt lengths × needle depths, one streamed chat request at a time, thinking off.
+  - Each request hides "the secret code for <random name> is <6-digit code>" in its own filler and asks for it at the end. The answer is read from `content`; the row passes when the code is the only 6-digit number in it.
+  - The filler is fitted to the target with the server's `/tokenize`, which renders messages through the same `online_renderer.preprocess_chat` as chat completions. It takes 4–5 calls and lands within 10 tokens of the target (login node, real tokenizer: 13.1 tokens per sentence, 126–130-token frame).
+  - Lengths over `max_model_len` (from `/v1/models`) are skipped with a note. Rows record TTFT, the first streamed chunk, which vLLM sends only after the first token.
+- **`scripts/quality_probe.py`** (stdlib), the #6 method: `run` decodes 24 fixed prompts (`scripts/data/quality_prompts.jsonl`) greedily and saves token ids, logprobs and the top-5 alternatives. `compare` reports the first divergence, agreement, exact matches, |Δlogprob| on the shared prefix, each flip's swing, and a verdict.
+  - The prompt set covers code, math, prose and tool calls (including a tool result to continue from). Its four long prompts, of 2.5K–7.8K tokens, are snapshots of this repo's README, journal and probe scripts, plus a seeded synthetic CSV.
+- **Design choices:**
+  - *Route:* chat completions with `logprobs`, `top_logprobs`, `return_token_ids` and `return_tokens_as_token_ids`, all in vLLM 0.26. `/v1/completions` on the rendered prompt would need the ids from `/tokenize` first, because Ergo's CONTROL framing never comes out of text. The chat route returns the prompt ids, so `compare` can check that both runs saw the same prompt, and its logprobs cover every output token before the parsers touch the text.
+  - *`cache_salt` per request:* vLLM hashes it into the first block, so no request reads another's KV. A TTFT is then a full prefill, and a rerun on the same server is a real rerun. That rerun is the noise floor, which the verdict needs because greedy decoding here is not reproducible (2026-12-03).
+  - *The swing of a flip is A's gap plus B's gap,* not the smaller of the two: A at a near-tie (0.3) while B prefers the other token by 2.0 is a 2.3-nat move. This is the same kind of delta as |Δlogprob|, over two tokens. A token outside a run's top-k gives a lower bound.
+  - *`bench.py` is an offline `LLM()`:* it loads the model itself and cannot share the node with a server, so a 16K row from it would cost a third model load. The `prefill` step measures TTFT at bench.py's 2K/8K/16K through the endpoint instead.
+- **`pbs_serve_probe.sh`:**
+  - Variants `quality_bf16`, `quality_fp8` and `quality_torch` (`ERGO_TRITON=0`); `quality` is the first two. Each serves at `ERGO_MAX_MODEL_LEN` 131072 by default.
+  - Steps: `prefill`, `quality` (twice on the baseline, for the noise floor), then `needle`. Quality runs before the needle grid, so a 128K request that kills the server cannot cost the comparison.
+  - The server's per-variant env goes through `env $VENV`, so the 131072 default and the torch switch do not leak into later variants.
+- **Tests:** 54 new.
+  - 27 needle-probe tests: grid parsing, depth placement, distinct filler, grading, the fit, skips, TTFT and exit codes, against a fake streaming vLLM.
+  - 20 quality-probe tests: divergence, agreement, Δlogprob, swing, verdicts, `run`/`compare` against a fake with deterministic logprobs.
+  - 3 prompt-set tests, one with the real renderer.
+  - 4 job tests: `VARIANTS=quality` end to end with the real probes against a fake Ergo, setting isolation, failures.
+- **Budget for `VARIANTS=quality,AGENTS=0`:** BF16 start 7–10 min (411–451 s in jobs 9159060 and 9159394), FP8 start 2–3 min warm (120–141 s), pytest ~1 min. Per server: prefill rows <1 min, a quality run ~4–5 min (BF16 twice), the needle grid ~3–5 min (three 128K prefills of an estimated 40–90 s each). That is 35–45 min, ~50 at worst.
+- **Next:**
+  - Run it on a debug node.
+  - Set the verdict limits from the measured noise floor; the defaults, 0.05 nats mean |Δlogprob| and a 0.5-nat swing, are guesses.
+  - Run `quality_torch` with `QUALITY_BASE` pointing at that job's BF16 run.
+  - Put the results in the README and in #7, #17 and #6.
+
+## 2026-12-04: first quality run: needles to 128K, BF16 vs FP8 KV, and NaN logprobs (job 9159870)
+- **The run:** `VARIANTS=quality,AGENTS=0`, 38m48s. Two fresh servers, BF16 KV then FP8 KV, each at `ERGO_MAX_MODEL_LEN=131072`. Each was healthy after 511 s and 440 s respectively. The CPU tests on the node: 228 passed.
+- **Needles: 9/9 on both servers** (8K, 32K and 128K × depths 0.1, 0.5 and 0.9), with 0 prefix-cache hits and 0 preemptions.
+- **Prefill TTFT on BF16:**
+
+  | Tokens | TTFT |
+  |---|---|
+  | 2K | 1.55 s |
+  | 8K | 3.23 s |
+  | 16K | 5.24 s |
+  | 32K | 9.5 s |
+  | 128K | 38.4 s |
+
+  That's flat at ~3.3K tok/s from 16K up. FP8 KV is 1–11% slower; at 128K it takes 42.8 s.
+- **Quality, FP8 vs BF16:** mean |Δlogprob| 0.0173 against a BF16 noise floor of 0.0135; exact 6/22 against the floor's 9/22. **CONSISTENT.**
+- **The noise floor itself is high:** BF16 vs its own rerun gave only 9/22 exact, with 8 wide flips. That's either MoE routing amplifying reduction-order noise, or the corruption below. See #6.
+- **NaN logprobs:**
+  - The first BF16 quality run had 2/24 prompts (`code_rust`, `code_shell`) fail with HTTP 400 `Out of range float values are not JSON compliant: nan`.
+  - The rerun on the same server passed both, and the FP8 server had none.
+  - Not deterministic, so it is being hunted with opt-in finite checks (branch `nan-hunt`). The job's exit 1 comes from those two errors.
+- **Issue comments:** #7, #17 and #6.
+
+## 2026-12-04: independent reference check against Hugging Face transformers' Ergo (#6; branch `hf-reference`)
+- **Why.** tests/test_moe.py checks the XPU kernel against a torch MXFP4 reference we wrote ourselves, so a misreading
+  of the checkpoint layout or the architecture shared by both would pass. transformers' own Ergo is an independent
+  reading.
+- **Reference.** transformers 5.26.0 (released 02:09 UTC today) contains Ergo (b5345886a, transformers PR #51575)
+  and the per-expert post-norm on the stock experts backends (fe0951406, PR #51615); `models/ergo/` has not changed
+  since. Venv `~/.venvs/ergo-ref`: `--system-site-packages` over the frameworks module, then
+  `pip install --no-deps transformers==5.26.0 huggingface-hub==2.4.0 tokenizers==0.23.3`. 5.26 needs hub >= 2.4 and
+  tokenizers >= 0.23.1 at import, where the module has 1.16.1 and 0.22.2, which stay as they are. torch 2.13.0a0 (XPU
+  build) and safetensors 0.8.0 come from the module.
+- **transformers can't load this checkpoint.** Its MXFP4 quantizer only handles GPT-OSS (`*_blocks`/`*_scales`), and
+  the model card sends transformers users to the BF16 release (Amazon-FMR/Ergo-bf16). So "HF's routine" is
+  `convert_moe_packed_tensors`, fed the checkpoint bytes as [E, out, in/32, 16] blocks; it returns HF's [E, in, out].
+- **Dequantization of the real experts** (`tests/reference/test_mxfp4_dequant.py`, 25 s): layers 1/31/63, experts
+  0/131/255, up and down. transformers' routine, test_moe.py `deq`, vllm_xpu_kernels' `dequant_wei` on the views
+  `ErgoXpuFusedMoe` passes, and the replay's copy agree **bit for bit** on 6.0e8 values; BF16 is exact. Of the 1275
+  tensors, only the 63 MoE layers' routed up/down (+ scales) are U8; the dense MLP, shared expert, attention, router
+  and head are BF16.
+- **Ground truth** (`test_mxfp4_vs_bf16_release.py`, opt-in with `ERGO_BF16_RELEASE=1`, 14 MB of HTTP range reads):
+  the MXFP4 release was made by SGLang PR #54467's `quantize_ergo_checkpoint.py`. Amazon's BF16 weights, re-quantized
+  by an independent implementation of its documented algorithm, reproduce the checkpoint's codes and scales
+  **byte for byte**: [E, out, in/2] along `in`, low nibble first, bias 127, without trusting either side.
+- **Tiny forward** (`test_hf_forward.py`, 12 s): the released config.json shrunk (8 layers, 3 and 7 global, window 8,
+  16 experts top-4), every parameter random, experts random MXFP4. HF's `save_pretrained` writes the published layout
+  (its reverse conversion mapping), and its `from_pretrained` reads it back. `tests/reference/ergo_mirror.py` replays
+  model.py/moe.py with ops.py's functions and the plugin's loader rules on the MXFP4 version. FP32: the same experts for
+  every token in every MoE layer, and every layer's residual and the logits within **8e-7** relative, for HF's eager,
+  grouped_mm and batched_mm experts. BF16, each layer fed HF's input: 3.2e-3 to 4.2e-3 (logits 1.7e-3); 2 of 168
+  token-layers flip a near-tie expert.
+  - **Mutation run:** of 26 plausible porting bugs, 25 fail the FP32 test (both window off-by-ones, NeoX RoPE, the
+    bias in the weights, a transposed square `wo`, ...). The 26th, an E8M0 bias of 128, is invisible to any forward:
+    a per-expert RMSNorm follows every expert, and it cancels a power-of-two factor (up to its 1e-12 eps).
+- **Real weights** (`test_real_layer.py`, 12 s, 5 GB): the checkpoint's layer 0 (dense MLP, local attention) through
+  transformers' modules and the replay, FP32: 2e-7 relative. MoE layers (~35 GB each in transformers' module) are
+  left to the node script.
+- **Audit** (`docs/reference_audit.md`, 28 items): **no bug found.** The numeric differences are at BF16 rounding or
+  below: q/k rounded twice in HF, HF's routing weights rounded to BF16, FP32 vs FP64 RoPE frequencies (3e-5 rad within
+  the window), and the plugin's BF16 shared-expert sum even in an FP32 model. The largest are the plugin's deliberate
+  BF16 logits (HF, upstream vLLM and NeMo use FP32) and the TP/EP all-reduces in BF16.
+- **NaN in job 9159870** (coordinator's request). Requests 4 and 5 of the quality set (`code_rust`, `code_shell`, back
+  to back) returned HTTP 400 for NaN logprobs, after their usual ~10 s; the rerun was clean. Checked:
+  - **The data:** all 126 E8M0 scale tensors (3.4e10 bytes) lie in 94..126 (2^-33..2^-1), with no 0xFF (NaN) and no
+    253/254 (which overflow for large codes). All 1275 tensors are finite.
+  - **The plugin's math:** every norm is FP32 with eps 1e-12; the router is FP32 with a clamped sum; the gated
+    residual's stable form never takes the square root of a negative; no attention row is all-masked; there is no
+    softcap. `test_nan_paths.py` (26 tests, plus an opt-in full scan) pins all of this down with crafted inputs,
+    against the plugin's own `route`, ops.py and transformers' modules. The norms only propagate a non-finite value
+    (inf becomes NaN at the next RMSNorm); they never create one.
+  - **CPU replay** (`replay_generation.py`, 34 min, 30 GB): both prompts as the rerun generated them (prompt ids
+    rebuilt with the chat template, sha256 equal to the probe's), through the plugin's math in BF16, one real layer
+    at a time. No non-finite value anywhere. The largest activation is 1.2e5 (layer 5's experts), the logits reach
+    68. Against the server's logprobs: top-1 95.3% / 98.4%, mean |Δ| 0.062 / 0.036 nats (max 2.47 / 0.72), above
+    the server's own run-to-run 0.0135.
+  - **So:** the NaN came from below the plugin's Python: an XPU kernel, oneCCL, or memory. Next run: set
+    `VLLM_COMPUTE_NANS_IN_LOGITS=1`, A/B `ERGO_TRITON=0` (the Triton path leaves GEMM2's output unzeroed), and stream
+    the two prompts to find the first NaN position. Plugin options for the coordinator: zero-fill the GEMM outputs
+    (moe.py:73, 84), or an env-gated finiteness sentinel per sublayer.
+- **Node script** (`scripts/hf_reference_logits.py`): transformers' layers built one at a time from the MXFP4
+  checkpoint, using transformers' own rename and transpose rules and its dequantization, about 35 GB on one tile. On
+  the tiny checkpoint it gives the same parameters, dtypes and logprobs as `from_pretrained`, to the last bit. It runs
+  in two steps because a tile can't hold it beside vLLM: (1) the reference, then (2) vLLM's `prompt_logprobs` for the
+  same ids, compared on top-1 agreement and |Δlogprob| of the next token and of the shared top-k. Prompts: 5 short
+  ones (19-61 tokens; the chat one with a short system prompt, as the template's default is long), plus 640 tokens of
+  LICENSE to cover the 512-token window.
+- **Learned:**
+  - transformers 5.26's `from_pretrained` enables Hub kernels by default and fails without the `kernels` package;
+    the reference passes `use_kernels=False`.
+  - HF derives head_dim as hidden / heads (128 here, as config.json).
+  - A cold Lustre file reads at 0.41 GB/s with one sequential reader (safetensors `get_tensor`) and 2.2 GB/s with 8
+    parallel `readinto`s (login node), so the script reads a layer's shard in parallel, one layer ahead.
+  - `node.sh` with `ERGO_PYTHON` insists on an installed plugin, so the reference step calls the venv's python
+    directly.
+- **Next:**
+  - Run step 1 on a free node (~10 min, read-bound: 626 GB at ~2 GB/s, then dequantization and forward), then step 2
+    against `serve_ergo.sh`.
+  - Repeat step 2 with `--hf-overrides '{"head_dtype": "float32"}'`, to separate the BF16 head from the rest.
+  - Put the numbers in the README table that #6 asks for.
+
+## 2026-12-04: the transformers comparison as one node job; FP32 logits; a zero-fill switch (#6; branch `hfref-job`)
+- **Branch.** `hfref-job` is `quality-probes` plus a merge of `hf-reference`. The journal was the only conflict, and
+  both entries are kept.
+- **`qsub -A <project> -v VARIANTS=hfref,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh`.** Before any server starts,
+  `hf_reference_logits.py` builds the reference on tile 0 alone (`ZE_AFFINITY_MASK=0`, the ergo-ref venv, at most
+  `HFREF_TIMEOUT` 1500 s). Then two servers each get the reference's token ids as prompt-logprob requests:
+  `hfref_bf16` (the plugin as served) and `hfref_fp32head` (FP32 logits).
+  - `summary.txt` gives, per prompt and for all: top-1 agreement, and |Δlogprob| of the next token and of the shared
+    top-k.
+  - A failed reference skips both servers. `HFREF_REFERENCE=<hf_ref.json>` reuses an earlier job's reference.
+- **FP32 logits need no plugin change.** `--hf-overrides '{"head_dtype":"float32"}'` sets `model_config.head_dtype`.
+  vLLM's `LogitsProcessor`, which is the plugin's `compute_logits`, then runs the BF16 head on FP32 operands: BF16
+  products with FP32 accumulation and output, as transformers does.
+  - `tests/test_fp32_head.py` checks this through the plugin's own `ErgoForCausalLM` on CPU. By default the logits
+    are BF16; with the override they are bit for bit `F.linear(h.float(), W.float())`.
+  - On XPU the cast copies the head's shard to FP32 every step: 2 GiB per last-stage tile.
+- **`ERGO_ZERO_MOE_BUFFERS=1`** (off by default; a flag in `ops.py`, two lines in `moe.py`, kept small for `nan-hunt`):
+  both grouped GEMMs write into `torch.zeros`, so the NaN hunt can A/B it. The torch path already zero-fills GEMM2.
+  `tests/test_moe_zero_buffers.py` runs the real `ErgoXpuFusedMoe.__call__` on CPU against fake XPU ops.
+- **`hf_reference_logits.py`:** a request vLLM fails (job 9159870's NaN 400) is now that prompt's row. The other
+  prompts are still compared, and the script exits 1.
+- **Budget** (one debug hour, `TESTS=0 AGENTS=0`): ~35 min.
+  - The reference takes 10-15 min: 626 GB at ~2 GB/s, then dequantization and the forward.
+  - Each server takes ~8.5 min to become healthy (511 s in job 9159870), each comparison under a minute, each stop
+    ~1.5 min.
+  - If the reference runs into its timeout, the job takes ~50 min.
+- **Tests:** CPU suites green before each commit: frameworks, exaforge-env with `PYTHONPATH=plugin`, and
+  `tests/reference` with the ergo-ref venv. The job tests drive the real script against fake servers and a fake
+  reference step.
+- **Next:** run the job. Then put its numbers in the README table that #6 asks for.
+
 ## 2026-12-04: a tool-call probe for the swarm's two failures (#20; branch `toolcall-probe`)
 - **Why:** in job 9159761, OpenClaude's toy-027 answered with half a call, `{"command":"printf '%s' 'swarm' | rev","description":"Reverse the word swarm"}}`. Codex's toy-009 and toy-024 ran the tool and then ended with no agent message (359 and 122 output tokens). The servers logged nothing, so telling the model from the parser needs raw outputs with their control tokens.
 - **Request set** (`scripts/data/toolcall_requests.jsonl`, 6 requests): turn 1 and the turn after one tool result, for OpenClaude 0.1.7 (chat completions), Codex 0.173.0 (Responses) and Claude Code 2.1.335 (Messages).
