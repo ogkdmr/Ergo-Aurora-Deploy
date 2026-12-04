@@ -123,13 +123,21 @@ if [[ ${SWARM:-0} == 1 ]]; then   # agents on this node, every endpoint a BASE_U
   NITEMS=${SWARM_ITEMS:-$((NEP * 4))}
   K=${SWARM_K:-$((NEP * 2))}
   # The toy bundle's words, repeated with fresh ids, so every endpoint gets several tasks.
-  $PY -c '
+  [[ $NITEMS == <1-> && $K == <1-> ]] && $PY -c '
 import json, sys
 words = [json.loads(l)["word"] for l in open(sys.argv[1]) if l.strip()]
 for i in range(int(sys.argv[2])):
     print(json.dumps({"id": f"toy-{i + 1:03d}", "word": words[i % len(words)]}))
 ' $BUNDLE/items.jsonl $NITEMS > $OUT/swarm_items.jsonl
-  for h in ${(s:,:)${SWARM_HARNESSES:-openclaude}// /,}; do
+  HARNESSES=(${(s:,:)${SWARM_HARNESSES:-openclaude}// /,})
+  ntasks=$(grep -c . $OUT/swarm_items.jsonl 2>/dev/null)
+  if [[ $NITEMS != <1-> || $K != <1-> ]] || (( ${ntasks:-0} != NITEMS )); then
+    # zero tasks would "pass" without starting an agent
+    echo "FAIL: toy swarm not run: SWARM_ITEMS=$NITEMS and SWARM_K=$K must be positive integers" \
+         "and the tasks must be generated (see $OUT/swarm_items.jsonl)" | tee -a $S
+    fails=$((fails + 1)); HARNESSES=()
+  fi
+  for h in $HARNESSES; do
     step "toy swarm $h: $NITEMS tasks, $K at once, over $NEP endpoint(s)"
     bin=()
     [[ $h == hermes ]] && bin=(--harness-bin ${HERMES_BIN:-$HOME/.venvs/hermes-agent/bin/hermes})
