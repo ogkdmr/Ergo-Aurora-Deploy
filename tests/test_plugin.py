@@ -60,6 +60,8 @@ def plugin_log(caplog):
 def test_register_logs_versions_and_warns_off_range(plugin_log, monkeypatch):
     import vllm
 
+    # Pin both versions: the installed vLLM may itself be unsupported (and then rightly warns).
+    monkeypatch.setattr(vllm, "__version__", "0.26.1.dev0+g568afb3a1.d20260803")
     vllm_ergo_xpu.register()
     assert not [r for r in plugin_log.records if r.levelno >= logging.WARNING]
     assert f"vllm-ergo-xpu {vllm_ergo_xpu.__version__}" in plugin_log.text and vllm.__version__ in plugin_log.text
