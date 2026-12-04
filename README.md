@@ -232,10 +232,9 @@ Startup takes about 9.5 min cold and 2.5–4 min warm; `/health` reports readine
 | `/v1/messages` | Anthropic Messages | thinking + text blocks, `tool_use`, SSE stream | **Claude Code** (`ANTHROPIC_BASE_URL`): completed a Bash tool task, in eager mode |
 
 **Known limits.** `tool_choice: "required"`, a named tool choice, and structured outputs need xgrammar, which can't use
-this SentencePiece tokenizer in vLLM 0.26; `"auto"` works. **Don't use `ERGO_GRAPHS=1` for agents yet:** under decode
-graphs, a real Claude Code session froze the engine (`RPC call to sample_tokens timed out`, job 9158615). A single
-22K-token request under graphs works (job 9158755), so the trigger is something else in Claude Code's traffic, probably
-concurrent long prefill and decode (#4).
+this SentencePiece tokenizer in vLLM 0.26; `"auto"` works. **Don't use `ERGO_GRAPHS=1` for agents:** under decode graphs, **two concurrent 22K-token requests hang the engine**
+(`RPC call to sample_tokens timed out`, job 9159394). The same load runs fine eagerly, and a single 22K request under
+graphs also works. This is the agent workload, and graphs help least there, so serve eagerly (the default) (#4).
 
 **Capacity and load** (one node, eager, 3000-token shared-prefix prompts, ExaForge `vllm_probe.py bench`):
 
