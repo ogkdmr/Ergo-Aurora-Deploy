@@ -6,7 +6,7 @@ MXFP4) on a **single ALCF Aurora node** (12 Intel PVC tiles × 64 GB = 768 GB) w
 The vLLM on Aurora has no Ergo support. Upstream support ([vLLM PR #71117](https://github.com/vllm-project/vllm/pull/71117))
 is NVIDIA-only. This repo provides an out-of-tree vLLM plugin that runs Ergo on Intel XPU.
 
-**Status:** works end to end (offline generation, eager mode), with fused Triton kernels for decode. It is not yet an OpenAI-compatible server. See [Performance](#performance) and [Roadmap](#roadmap).
+**Status:** works end to end, offline and as an OpenAI/Anthropic-compatible `vllm serve` endpoint for coding agents (see [Serving agents](#serving-agents-vllm-serve)), with fused Triton kernels. See [Performance](#performance) and [Roadmap](#roadmap).
 
 ## Results (one Aurora node, Dec 2026)
 
@@ -52,6 +52,7 @@ Ergo architecture, from `config.json` and the upstream PR:
 | `plugin/vllm_ergo_xpu/triton_ops.py` | Fused Triton kernels (used by default): residual-norm boundary, QK-norm + RoPE, per-expert norm + top-k gather, router. |
 | `plugin/vllm_ergo_xpu/moe.py` | MoE on the XPU MXFP4 grouped-GEMM kernel (`vllm_xpu_kernels.XpuFusedMoe`), with the per-expert norm inserted before `moe_gather`. Also does manual EP and the routing. |
 | `plugin/vllm_ergo_xpu/model.py` | Model and decoder layers, with pipeline-parallel support. Only the FP32 residual crosses stages. Includes a rank-local weight loader. |
+| `plugin/vllm_ergo_xpu/tokenizer.py`, `renderer.py`, `parser.py` | Chat support, all registered as `ergo`: SentencePiece `ErgoTokenizer`; chat renderer (messages → token IDs, matching `chat_template.jinja`); reasoning and tool-call parsers on vLLM's parser engine. |
 | `plugin/vllm_ergo_xpu-0.1.dist-info/` | Entry-point metadata. Putting `plugin/` on `PYTHONPATH` is enough; no `pip install` needed. |
 
 Key implementation details:
@@ -183,8 +184,9 @@ scripts/node.sh logs/run.log scripts/run_ergo.py --max-tokens 1024 --batch 32
 
 ### Prompt format
 
-The chat format isn't ported yet, so vLLM runs with `skip_tokenizer_init=True`. `run_ergo.py` builds token IDs itself with
-SentencePiece (`tokenizer.model`), matching `chat_template.jinja`:
+The default `run_ergo.py` path runs vLLM with `skip_tokenizer_init=True` and builds token IDs itself with SentencePiece
+(`tokenizer.model`), matching `chat_template.jinja`. The chat path below and `vllm serve` do this through the plugin's
+renderer instead:
 
 ```
 System<ctrl0>{system}<ctrl100>\nUser<ctrl0>{user}<ctrl100>\nAssistant<ctrl0><ctrl1>
@@ -204,6 +206,53 @@ tool results in call order), and reasoning / tool-call parsers (`--reasoning-par
 CONTROL pieces. Not ported from the upstream PR: xgrammar structural tags (forced `tool_choice`), strict-thinking logits
 processor, structured outputs with this tokenizer. History tool-call arguments given as strings are re-serialized compactly
 (as upstream does), where `chat_template.jinja` pastes them verbatim. CPU tests: `tests/chat/`.
+
+## Serving agents (`vllm serve`)
+
+One node serves Ergo through vLLM's own OpenAI- and Anthropic-compatible server, so an endpoint can be the `BASE_URL`
+of a coding agent:
+
+```bash
+scripts/serve_ergo.sh            # on a compute node: TP=4 x PP=3, served model name "ergo", port 8000
+#   env: PORT, ERGO_MAX_MODEL_LEN (65536), ERGO_MAX_NUM_SEQS (64), ERGO_GRAPHS=1 (see the warning below);
+#   extra args go to `vllm serve`, e.g. --kv-cache-dtype fp8
+# from other nodes: http://<host>.hsn.cm.aurora.alcf.anl.gov:8000 (set no_proxy for *.hsn.cm.aurora.alcf.anl.gov)
+```
+
+It runs `--enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo`. Answers come back in `content` and
+Ergo's reasoning in `reasoning_content`. To turn thinking off, send `chat_template_kwargs: {"enable_thinking": false}`.
+Startup takes about 9.5 min cold and 2.5–4 min warm; `/health` reports readiness.
+
+**Compatibility, verified on a node** (jobs 9158521, 9158615, 9158755; `scripts/probe_api.py`, ExaForge `vllm_probe.py smoke`):
+
+| Route | Protocol | Checks that pass | Harness tried |
+|---|---|---|---|
+| `/v1/chat/completions` | OpenAI Chat Completions | answer/reasoning split, thinking off, tool call, multi-turn tool loop, streaming | **OpenClaude**: completed a Bash tool task (Hermes and Pi speak this protocol; their CLIs are not tested yet) |
+| `/v1/responses` | OpenAI Responses | text, `function_call` | Codex CLI not installed yet (ExaForge #20) |
+| `/v1/messages` | Anthropic Messages | thinking + text blocks, `tool_use`, SSE stream | **Claude Code** (`ANTHROPIC_BASE_URL`): completed a Bash tool task, in eager mode |
+
+**Known limits.** `tool_choice: "required"`, a named tool choice, and structured outputs need xgrammar, which can't use
+this SentencePiece tokenizer in vLLM 0.26; `"auto"` works. **Don't use `ERGO_GRAPHS=1` for agents yet:** under decode
+graphs, a real Claude Code session froze the engine (`RPC call to sample_tokens timed out`, job 9158615). A single
+22K-token request under graphs works (job 9158755), so the trigger is something else in Claude Code's traffic, probably
+concurrent long prefill and decode (#4).
+
+**Capacity and load** (one node, eager, 3000-token shared-prefix prompts, ExaForge `vllm_probe.py bench`):
+
+| Concurrent requests | 1 | 8 | 32 | 64 |
+|---|---|---|---|---|
+| Aggregate tok/s | 10.8 | 69.5 | 182 | 297 |
+| Per-request tok/s | 10.8 | 9.0 | 5.9 | 4.8 |
+
+Prefix-cache hit rate was 97% with 0 preemptions. KV cache (`scripts/kv_probe.py`, job 9158755): one 60K-token context
+takes **5.4%** of the node's pool in BF16 (about 18 such contexts per node, ~123 KiB/token effective) and **3.0%** with
+`--kv-cache-dtype fp8` (about 33 per node). FP8 KV passed every probe check; its quality beyond that is untested (#6, #17).
+Prefill runs at about 3.3K tokens/s, so re-prefilling an evicted 60K context costs about 18 s.
+
+**Validate a deployment unattended:**
+`qsub -A <project> -v VARIANTS="eager fp8kv",TESTS=1,AGENTS=1,ERGO_MAX_MODEL_LEN=131072 scripts/pbs_serve_probe.sh`
+runs pytest on GPU, then for each server variant the API probe, ExaForge's smoke test, the headless agents (first
+variant only), the load test and the KV probe. Results go to `logs/serve/<jobid>/`, with `summary.txt` first.
 
 ## Gotchas
 
