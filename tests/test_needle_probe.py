@@ -220,12 +220,14 @@ def test_without_tokenize_the_prompt_is_sized_by_estimate(fake_vllm, tmp_path):
     assert sum(path == "/tokenize" for path, _ in fake_vllm.requests) == 1   # asked once, then estimated
 
 
-def test_ttft_is_the_first_streamed_chunk(fake_vllm, tmp_path):
-    fake_vllm.delay = 0.4   # before the first chunk, and again before the answer
+def test_ttft_is_the_first_generated_token_not_an_early_role_chunk(fake_vllm, tmp_path):
+    fake_vllm.delay = 0.4   # before the first (role-only) chunk, and again before the answer
     r, rows = run_probe(fake_vllm, tmp_path, "--lengths", "300", "--depths", "0.5", "--no-warmup")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert 0.35 < rows[0]["ttft_s"] < rows[0]["first_text_s"] <= rows[0]["total_s"]
-    assert rows[0]["first_text_s"] - rows[0]["ttft_s"] > 0.3
+    x = rows[0]
+    assert 0.35 < x["first_chunk_s"] < x["ttft_s"] <= x["total_s"] and not x["ttft_from_first_chunk"]
+    assert x["ttft_s"] - x["first_chunk_s"] > 0.3   # the role chunk's head start is not counted as prefill
+    assert x["prefill_tok_s"] == pytest.approx(x["prompt_tokens"] / x["ttft_s"], rel=0.01)
 
 
 def test_a_bad_grid_is_a_usage_error():

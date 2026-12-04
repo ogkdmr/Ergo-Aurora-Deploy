@@ -18,7 +18,8 @@ with a note, when it plus --max-tokens exceeds the server's max_model_len (from 
 request has its own cache_salt, so none reads KV from the prefix cache and its prefill is complete.
 
 Per row: target and actual prompt tokens, depth, pass/fail and the answer, TTFT (the first streamed
-chunk, which vLLM sends after the first token), total time and prefill tokens/s. Rows print as a
+chunk that carries generated output, so a role-only chunk sent early cannot shorten it; the first
+chunk's own time is kept as first_chunk_s), total time and prefill tokens/s. Rows print as a
 table as they finish; --out writes them as JSONL. A short warmup request first absorbs the Triton
 JIT compiles. Stdlib only.
 
@@ -181,7 +182,7 @@ class Endpoint:
         body = {"model": self.model, "messages": messages, "max_tokens": max_tokens, "temperature": 0,
                 "stream": True, "stream_options": {"include_usage": True},
                 "chat_template_kwargs": NO_THINKING, "cache_salt": os.urandom(16).hex()}
-        content, reasoning, usage, finish, ttft, first_text = [], [], None, None, None, None
+        content, reasoning, usage, finish, ttft, first_chunk = [], [], None, None, None, None
         t0 = time.perf_counter()
         with post(self.base, "/v1/chat/completions", body, self.timeout) as r:
             for raw in r:
@@ -196,22 +197,22 @@ class Endpoint:
                     raise RuntimeError(f"error in stream: {json.dumps(ev)[:300]}")
                 now = time.perf_counter() - t0
                 for ch in ev.get("choices") or []:
-                    ttft = now if ttft is None else ttft
+                    first_chunk = now if first_chunk is None else first_chunk
                     d = ch.get("delta") or {}
                     c, rc = d.get("content") or "", d.get("reasoning_content") or d.get("reasoning") or ""
-                    if (c or rc) and first_text is None:
-                        first_text = now
+                    if (c or rc or d.get("tool_calls")) and ttft is None:   # the first generated token
+                        ttft = now
                     content.append(c)
                     reasoning.append(rc)
                     finish = ch.get("finish_reason") or finish
                 if ev.get("usage"):
                     usage = ev["usage"]
-        if ttft is None:
+        if first_chunk is None:
             raise RuntimeError("the stream had no choices")
         if not usage or "prompt_tokens" not in usage:
             raise RuntimeError("the stream had no usage block")
         return {"answer": "".join(content), "reasoning": "".join(reasoning), "usage": usage, "finish": finish,
-                "ttft_s": ttft, "first_text_s": first_text, "total_s": time.perf_counter() - t0}
+                "ttft_s": ttft, "first_chunk_s": first_chunk, "total_s": time.perf_counter() - t0}
 
 
 def run_one(ep, seed, target, depth, max_tokens, max_len):
@@ -236,9 +237,11 @@ def run_one(ep, seed, target, depth, max_tokens, max_len):
             "tokenized_tokens": counted, "depth_actual": round(depth_actual, 4), "filler_sentences": n,
             "answer": r["answer"].strip()[:200], "reasoning": r["reasoning"].strip()[:200],
             "completion_tokens": r["usage"].get("completion_tokens"), "finish_reason": r["finish"],
-            "ttft_s": round(r["ttft_s"], 3),
-            "first_text_s": None if r["first_text_s"] is None else round(r["first_text_s"], 3),
-            "total_s": round(r["total_s"], 3), "prefill_tok_s": round(prompt_tokens / max(r["ttft_s"], 1e-9), 1)}
+            # a stream that generated no text at all has no TTFT; its first chunk stands in (flagged)
+            "ttft_s": round(r["ttft_s"] if r["ttft_s"] is not None else r["first_chunk_s"], 3),
+            "ttft_from_first_chunk": r["ttft_s"] is None, "first_chunk_s": round(r["first_chunk_s"], 3),
+            "total_s": round(r["total_s"], 3),
+            "prefill_tok_s": round(prompt_tokens / max(r["ttft_s"] or r["first_chunk_s"], 1e-9), 1)}
 
 
 HEADER = f"{'target':>7} {'actual':>7} {'depth':>5}  {'result':<6} {'ttft_s':>7} {'total_s':>7} {'tok/s':>7}  answer"
