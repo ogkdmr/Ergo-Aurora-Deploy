@@ -10,7 +10,7 @@
 #   qsub -A <project> [-v AEGIS_ENV=<env>,AEGIS_CONFIG=<yaml>,EXAFORGE=<repo>,SERVED=<name>] scripts/pbs_aegis_validate.sh
 # Steps: `aegis launch` in this allocation -> on EVERY endpoint at once, ExaForge `vllm_probe.py
 # smoke` (plus, for Ergo, scripts/probe_api.py and `--expect-reasoning`) -> optional checks below
-# -> shutdown.
+# -> shutdown. The job exits 1 if any probe or check fails.
 # KVCAP=1 adds a KV-capacity probe (KV_LEN, KV_CAP_LEVELS, KV_MAX_TOKENS) on the first endpoint.
 # For multi-node instances submit with -l select=<nodes>, e.g. the 2-node Ergo layout:
 #   qsub -l select=2 -v AEGIS_CONFIG=$HOME/wt/aegis-ergo/configs/ergo_2node.yaml,KVCAP=1 ...
@@ -88,7 +88,8 @@ if [[ ${KVCAP:-0} == 1 ]]; then   # KV capacity on the first endpoint (issues #7
   timeout 1500 $PY $REPO/scripts/kv_probe.py http://$EP --len ${KV_LEN:-60000} \
       --levels ${KV_CAP_LEVELS:-16} --max-tokens ${KV_MAX_TOKENS:-2048} \
       --out $OUT/kv_cap.jsonl > $OUT/kv_cap.log 2>&1
-  echo "exit $? $(cut -c1-260 $OUT/kv_cap.jsonl 2>/dev/null)" | tee -a $S
+  rc=$?; (( rc )) && fails=$((fails + 1))
+  echo "exit $rc $(cut -c1-260 $OUT/kv_cap.jsonl 2>/dev/null)" | tee -a $S
   grep -h -E "GPU KV cache size|Maximum concurrency" $OUT/logs/*.out $OUT/logs/*.err 2>/dev/null \
       | sed 's/^.*\] //' | sort -u | head -4 >> $S
 fi
@@ -96,4 +97,5 @@ fi
 step "shutdown"
 $AEGIS_ENV/bin/aegis shutdown --endpoints-file $OUT/endpoints.txt > $OUT/aegis_shutdown.log 2>&1
 pkill -KILL -u $USER -f 'vllm serve|vllm.entrypoints|VLLM::' 2>/dev/null
+if (( fails )); then step "JOB FAILED ($fails failed check(s))"; exit 1; fi
 step "JOB DONE"
