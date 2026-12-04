@@ -329,3 +329,18 @@ def test_reports_count_a_failed_remap_validation_and_a_response_during_it_is_inc
     assert out[-1] == ("NaN responses with an ERGO_NAN non-finite report while they ran: 0 of 1; inconclusive (remap "
                        "validation failed while they ran, so a layer's permuted rows went unchecked): during (c1x1 "
                        "rep 1)")
+
+
+def test_reports_without_a_checked_worker_call_a_nan_response_inconclusive(tmp_path):
+    """Copilot (PR #25): with no 'checks on' line in the log, a NaN response was still 'not seen by the checks' and
+    blamed on the sampler or unchecked code. No worker is known to have checked it: it is inconclusive."""
+    log = "(APIServer pid=10) INFO 12-04 10:06:52 [api_utils.py:273] non-default args: {}\n"
+    requests = [{"meta": {"started": "2026-12-04T10:00:00"}},
+                {"pass": "c1x1", "rep": 1, "id": "code_rust", "outcome": "nan", "start": at("10:20:00"),
+                 "end": at("10:20:10")}]
+    r = reports(tmp_path, log, requests)
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = r.stdout.splitlines()
+    assert out[0].startswith("ERGO_NAN in serve.log: checks on in 0 workers; 0 first non-finite reports")
+    assert out[-1] == ("NaN responses with an ERGO_NAN non-finite report while they ran: 0 of 1; inconclusive (no "
+                       "worker logged 'checks on', so none is known to have checked): code_rust (c1x1 rep 1)")

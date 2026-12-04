@@ -22,7 +22,7 @@ last) logged while it ran: by time, so with requests in flight together a match 
 NaN response with none was not seen by the checks, so it came after the logits (the sampler, the logprobs) or from a
 place they do not cover; once a worker caps its repeat lines, an unmatched response after that is inconclusive, and
 so is one that ran while a report or a remap validation failed (listed with the reports; a failed validation counts as
-a remap fault).
+a remap fault), and so is every one if no worker logged 'checks on'.
 
 Exit status. run: 1 if a request failed for another reason (an HTTP error, a timeout, a response without logprobs):
 the server broke. NaN failures are findings, as DRIFT verdicts are for quality_probe.py. reports: 1 if the log is
@@ -221,6 +221,8 @@ def cmd_reports(a):
                  for r in reports if r["lines"][0].startswith("remap validation failed")]
 
         def doubt(r):   # why an unmatched NaN response is inconclusive; None if it is not
+            if not on:
+                return "no worker logged 'checks on', so none is known to have checked"
             if caps and r["end"] + 2 >= min(caps):
                 return (f"non-finite repeats capped on {len(caps)} workers from "
                         f"{time.strftime('%H:%M:%S', time.localtime(min(caps)))}, so a report may be unlogged")
