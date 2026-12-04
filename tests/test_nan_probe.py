@@ -246,9 +246,9 @@ forward passes 20..60 at {t0:.3f}..{t1:.3f} (epoch s; repeat lines are capped at
 
 
 def test_reports_after_the_repeat_cap_match_tallies_and_call_the_rest_inconclusive(tmp_path):
-    """Copilot (PR #25): past the repeat cap a NaN response could be called 'not seen by the checks'. A tally line
-    covers its time range; a response after the cap that nothing covers is inconclusive, not unseen. Repeats are
-    counted per kind (a capped nondeterministic site's repeats are not non-finite ones)."""
+    """Copilot (PR #25): past the repeat cap a NaN response could be called 'not seen by the checks'. A response after
+    the cap that no logged failure matches, one inside a tally's range included, is inconclusive, not unseen. Repeats
+    are counted per kind (a capped nondeterministic site's repeats are not non-finite ones)."""
     log = CAPPED_LOG.format(t0=at("10:25:00"), t1=at("10:30:00"))
     requests = [{"meta": {"started": "2026-12-04T10:00:00"}},
                 {"pass": "c1x1", "rep": 1, "id": "before_cap", "outcome": "nan", "start": at("10:15:00"),
@@ -262,7 +262,27 @@ def test_reports_after_the_repeat_cap_match_tallies_and_call_the_rest_inconclusi
     out = r.stdout.splitlines()
     assert out[0] == ("ERGO_NAN in serve.log: checks on in 1 workers; 1 first non-finite reports (+1 repeats, +40 "
                       "tallied), 1 nondeterministic kernels (+1 repeats, +0 tallied), 0 remap faults, 0 invalid routes")
-    assert out[-1] == ("NaN responses with an ERGO_NAN non-finite report while they ran: 1 of 3; inconclusive "
-                       "(non-finite repeats capped on 1 workers from 10:21:00, so a report may be unlogged): after_cap "
-                       "(c1x1 rep 1); without one: before_cap (c1x1 rep 1) -> not seen by the checks: after the "
-                       "logits (sampler, logprobs) or unchecked")
+    assert out[-1] == ("NaN responses with an ERGO_NAN non-finite report while they ran: 0 of 3; inconclusive "
+                       "(non-finite repeats capped on 1 workers from 10:21:00, so a report may be unlogged): in_tally "
+                       "(c1x1 rep 1), after_cap (c1x1 rep 1); without one: before_cap (c1x1 rep 1) -> not seen by the "
+                       "checks: after the logits (sampler, logprobs) or unchecked")
+
+
+def test_reports_match_a_tallys_first_and_last_failure_not_the_range_between(tmp_path):
+    """Copilot (PR #25): a tally logs the times of its first and last failure only. With failures at 10:30:00 and
+    10:30:10, a response from 10:30:04 to 10:30:06 was matched though neither ran while it did: it is inconclusive.
+    One that spans the range's end is matched."""
+    t0, t1 = at("10:30:00"), at("10:30:10")
+    log = ("(Worker_PP0_TP0 pid=20) WARNING 12-04 10:07:01 [nan_check.py:400] ERGO_NAN checks on (pp=0 tp=0): x\n"
+           "(Worker_PP0_TP0 pid=20) WARNING 12-04 10:30:10 [nan_check.py:300] ERGO_NAN tally non-finite: 2 more events "
+           f"in forward passes 20..30 at {t0:.3f}..{t1:.3f} (epoch s; repeat lines are capped at 200 per worker)\n")
+    requests = [{"meta": {"started": "2026-12-04T10:00:00"}},
+                {"pass": "c16x2", "rep": 1, "id": "inside", "outcome": "nan", "start": at("10:30:04"),
+                 "end": at("10:30:06")},
+                {"pass": "c16x2", "rep": 1, "id": "at_end", "outcome": "nan", "start": at("10:30:09"),
+                 "end": at("10:30:12")}]
+    r = reports(tmp_path, log, requests)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines()[-1] == ("NaN responses with an ERGO_NAN non-finite report while they ran: 1 of 2; "
+                                         "inconclusive (non-finite repeats capped on 1 workers from 10:30:00, so a "
+                                         "report may be unlogged): inside (c16x2 rep 1)")

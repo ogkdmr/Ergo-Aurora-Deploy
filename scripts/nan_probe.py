@@ -17,8 +17,9 @@ first; the ones left are counted as skipped.
 reports: the ERGO_NAN lines that a server with ERGO_NAN_CHECK=1 logged (plugin/vllm_ergo_xpu/nan_check.py): how many
 workers had the checks on, each report's worker, layer and site with its verdict (where the NaN first appears) and
 replay line, and the sites that failed again; repeats and tallies are counted per kind. With --requests (run's
-JSONL), each NaN response is matched with the non-finite reports, repeats and tally ranges logged while it ran. A NaN
-response with none was not seen by the checks, so it came after the logits (the sampler, the logprobs) or from a
+JSONL), each NaN response is matched with the non-finite reports, repeats and tallied failures (a tally's first and
+last) logged while it ran: by time, so with requests in flight together a match does not say whose failure it was. A
+NaN response with none was not seen by the checks, so it came after the logits (the sampler, the logprobs) or from a
 place they do not cover; once a worker caps its repeat lines, an unmatched response after that is inconclusive.
 
 Exit status. run: 1 if a request failed for another reason (an HTTP error, a timeout, a response without logprobs):
@@ -200,10 +201,11 @@ def cmd_reports(a):
                                                                   sorted(sites.items(), key=lambda kv: -kv[1])))
     nan_rows = [r for r in rows if r.get("outcome") == "nan"]
     if nan_rows:   # 2 s of slack: the log's timestamps are whole seconds
+        # a tally names the times of its first and last failure only: a response inside its range without either
+        # end matches none (and is past its worker's repeat cap, so inconclusive)
         times = [r["ts"] for r in reports + repeats if r["kind"] == "non-finite"]
-        spans = [(t["t0"], t["t1"]) for t in tallies if t["kind"] == "non-finite"]
-        seen = [r for r in nan_rows if any(r["start"] - 2 <= t <= r["end"] + 2 for t in times)
-                or any(t0 <= r["end"] + 2 and t1 >= r["start"] - 2 for t0, t1 in spans)]
+        times += [t[end] for t in tallies if t["kind"] == "non-finite" for end in ("t0", "t1")]
+        seen = [r for r in nan_rows if any(r["start"] - 2 <= t <= r["end"] + 2 for t in times)]
         caps = [ts for (_, kind), ts in capped.items() if kind == "non-finite"]
         doubt = [r for r in nan_rows if r not in seen and caps and r["end"] + 2 >= min(caps)]
         unseen = [r for r in nan_rows if r not in seen and r not in doubt]
