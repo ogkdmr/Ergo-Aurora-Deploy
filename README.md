@@ -52,6 +52,7 @@ Ergo architecture, from `config.json` and the upstream PR:
 | `plugin/vllm_ergo_xpu/triton_ops.py` | Fused Triton kernels (used by default): residual-norm boundary, QK-norm + RoPE, per-expert norm + top-k gather, router. |
 | `plugin/vllm_ergo_xpu/moe.py` | MoE on the XPU MXFP4 grouped-GEMM kernel (`vllm_xpu_kernels.XpuFusedMoe`), with the per-expert norm inserted before `moe_gather`. Also does manual EP and the routing. |
 | `plugin/vllm_ergo_xpu/model.py` | Model and decoder layers, with pipeline-parallel support. Only the FP32 residual crosses stages. Includes a rank-local weight loader. |
+| `plugin/vllm_ergo_xpu/nan_check.py` | `ERGO_NAN_CHECK=1`: a finiteness check at every stage of every layer, which reports where a forward pass first goes non-finite (off by default, and then free). See [NaN hunt](#nan-hunt-20). |
 | `plugin/vllm_ergo_xpu/tokenizer.py`, `renderer.py`, `parser.py` | Chat support, all registered as `ergo`: SentencePiece `ErgoTokenizer`; chat renderer (messages → token IDs, matching `chat_template.jinja`); reasoning and tool-call parsers on vLLM's parser engine. |
 | `plugin/vllm_ergo_xpu-0.2.0.dist-info/` | Hand-written entry-point metadata, so that `plugin/` on `PYTHONPATH` works without `pip install` (see [Install the plugin](#install-the-plugin)). |
 | `pyproject.toml` | The `vllm-ergo-xpu` package: entry point, version from `__version__`, no dependencies. Also the ruff config. |
@@ -358,6 +359,32 @@ failing the job; failed requests fail it.
 
 The verdict's limits are still the provisional ones (mean |Δlogprob| ≤ max(0.05, 2× the floor), and no more wide flips
 than 2× the floor's), until that noise is understood.
+
+### NaN hunt (#20)
+
+Job 9159870 got HTTP 400 `Out of range float values are not JSON compliant: nan` for two of 24 greedy requests with
+`logprobs`, which a rerun on the same server did not repeat. To find where the NaN enters:
+
+- **`ERGO_NAN_CHECK=1`** (server env) checks `torch.isfinite` at every stage boundary of every layer: QKV, QK-norm +
+  RoPE, attention, `wo`, both residual-norm boundaries, layer 0's dense MLP, and in the MoE the shared expert, router
+  logits, routes, remap, GEMM1, ReLU², GEMM2, the per-expert norm + gather and the all-reduce; plus each stage's input,
+  the final norm and the logits. Permuted MoE buffers are checked only on the rows the kernels write, and remap's
+  bookkeeping is validated (each local route on its own row, inside its expert's segment). The first non-finite site
+  of a forward pass is logged at ERROR, once per (layer, site), with the ranks, rows, tokens and positions, the MoE
+  routes, and whether the site's inputs were finite. Every line starts with `ERGO_NAN`. Each check syncs, so serve
+  eagerly. Off, nothing runs: the call sites are `if` guards.
+- **`ERGO_NAN_REPLAY=1`** also reruns each local kernel on the same inputs and compares bit for bit, which catches
+  races and reads of unowned memory that leave finite garbage. **`ERGO_NAN_DUMP=<dir>`** saves a small `.pt` per
+  report.
+- **`scripts/nan_probe.py run <url> --out nan.jsonl --passes c16x2,c1x1`** sends the quality prompt set in passes (16
+  at once twice, then one at a time) and counts the NaN responses per prompt and pass. **`reports serve.log
+  --requests nan.jsonl`** summarizes the server's reports and flags NaN responses that no report covers (a NaN after
+  the logits).
+
+**On a node:** `qsub -A <project> -v VARIANTS=nanhunt,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh` (~50 min). It
+serves with the checks and replays on, Triton kernels first, then the torch path (`ERGO_TRITON=0`), and runs the probe
+right after each start (`NANHUNT_PASSES`, `NANHUNT_MAX_TOKENS`, `NANHUNT_DEADLINE`, `NANHUNT_REPLAY`, `NANHUNT_BUDGET`).
+Each variant's `nanhunt.txt` has the first-NaN sites; `ergo_nan.log` has the raw lines.
 
 ## Gotchas
 
