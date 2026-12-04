@@ -49,6 +49,9 @@ vllm:prefix_cache_queries_total{engine="0",model_name="ergo"} 1000.0
 vllm:prefix_cache_hits_total{engine="0",model_name="ergo"} 750.0
 vllm:external_prefix_cache_hits_total{engine="0",model_name="ergo"} 5.0
 vllm:generation_tokens_total{engine="0",model_name="ergo"} 4.2e+03
+vllm:prompt_tokens_total{engine="0",model_name="ergo"} 900.0
+vllm:prompt_tokens_cached_total{engine="0",model_name="ergo"} 600.0
+vllm:prompt_tokens_cached_created{engine="0",model_name="ergo"} 1.7649e+09
 """
 
 
@@ -56,30 +59,33 @@ def test_metrics_combine_engines_and_ignore_lookalikes():
     m = ab.parse_metrics(METRICS)
     assert m["kv"] == 0.5 and m["running"] == 7 and m["waiting"] == 2   # KV: the fullest engine; counts: summed
     assert (m["preemptions"], m["queries"], m["hits"], m["generated"]) == (1, 1000, 750, 4200)
-    assert m["prompt"] is None   # not exported: None, not an error
-    assert ab.parse_metrics("") == dict.fromkeys(m)
+    assert (m["prompt"], m["cached"]) == (900, 600)
+    assert ab.parse_metrics("") == dict.fromkeys(m)   # not exported: None, not an error
 
 
-def sample(kv=None, running=None, waiting=None, preemptions=None, hits=None, queries=None, generated=None):
+def sample(kv=None, running=None, waiting=None, preemptions=None, hits=None, queries=None, generated=None,
+           prompt=None, cached=None):
     return {"kv": kv, "running": running, "waiting": waiting, "preemptions": preemptions, "hits": hits,
-            "queries": queries, "generated": generated, "prompt": None}
+            "queries": queries, "generated": generated, "prompt": prompt, "cached": cached}
 
 
 def test_window_metrics_gauges_counters_and_hit_rate():
-    samples = [(0.0, sample(0.1, 1, 0, 2, 100, 1000, 10)),
-               (1.0, sample(0.2, 4, 0, 2, 150, 1200, 20)),   # the last sample at or before the window: the baseline
-               (2.0, sample(0.6, 8, 3, 3, 400, 1600, 50)),
-               (2.5, None),                                   # a failed poll is skipped
-               (3.0, sample(0.4, 6, 1, 5, 950, 2200, 90)),
-               (9.0, sample(0.9, 9, 9, 9, 9999, 9999, 999))]  # after the window
+    samples = [(0.0, sample(0.1, 1, 0, 2, 100, 1000, 10, 800, 100)),
+               (1.0, sample(0.2, 4, 0, 2, 150, 1200, 20, 900, 150)),   # the last at or before the window: the base
+               (2.0, sample(0.6, 8, 3, 3, 400, 1600, 50, 1000, 200)),
+               (2.5, None),                                             # a failed poll is skipped
+               (3.0, sample(0.4, 6, 1, 5, 950, 2200, 90, 1400, 550)),
+               (9.0, sample(0.9, 9, 9, 9, 9999, 9999, 999, 9999, 9999))]  # after the window
     w = ab.window_metrics(samples, 1.5, 3.0)
     assert w["samples"] == 2 and w["kv_mean"] == pytest.approx(0.5) and w["kv_peak"] == 0.6
     assert (w["running_mean"], w["running_peak"], w["waiting_peak"]) == (7, 8, 3)
     assert (w["preemptions"], w["hits"], w["queries"], w["generated"]) == (3, 800, 1000, 70)
-    assert w["hit_rate"] == pytest.approx(0.8)   # (950 - 150) / (2200 - 1200)
-    assert w["prompt"] is None
-    assert ab.window_metrics([(0.0, sample(hits=5, queries=10)), (1.0, sample(hits=5, queries=10))], 0.5, 1)[
-        "hit_rate"] is None   # no query in the window: no rate
+    assert (w["prompt"], w["cached"]) == (500, 400)
+    assert w["hit_rate"] == pytest.approx(0.8)          # cached per prompt token: (550 - 150) / (1400 - 900)
+    assert w["lookup_hit_rate"] == pytest.approx(0.8)   # per lookup: (950 - 150) / (2200 - 1200)
+    quiet = ab.window_metrics([(0.0, sample(hits=5, queries=10, prompt=10, cached=5)),
+                               (1.0, sample(hits=5, queries=10, prompt=10, cached=5))], 0.5, 1)
+    assert quiet["hit_rate"] is None and quiet["lookup_hit_rate"] is None   # no request in the window: no rate
     reset = ab.window_metrics([(0.0, sample(preemptions=7)), (1.0, sample(preemptions=2))], 0.5, 1.0)
     assert reset["preemptions"] == 0   # a counter that went down (a restarted server) is not a negative count
     assert ab.window_metrics([], 0, 1)["kv_peak"] is None
@@ -87,12 +93,13 @@ def test_window_metrics_gauges_counters_and_hit_rate():
 
 def test_endpoints_combine_into_one_view():
     a = {**dict.fromkeys(("kv_mean", "running_mean", "waiting_mean", "preemptions")), "kv_peak": 0.5,
-         "running_peak": 8, "waiting_peak": 1, "hits": 80, "queries": 100, "generated": 10, "prompt": None,
-         "samples": 3}
-    b = {**a, "kv_peak": 0.75, "running_peak": 4, "hits": 20, "queries": 100, "preemptions": 2}
+         "running_peak": 8, "waiting_peak": 1, "hits": 80, "queries": 100, "generated": 10, "prompt": 100,
+         "cached": 90, "samples": 3}
+    b = {**a, "kv_peak": 0.75, "running_peak": 4, "hits": 20, "queries": 100, "preemptions": 2, "prompt": 300,
+         "cached": 110}
     m = ab.combine([a, b])
-    assert m["kv_peak"] == 0.75 and m["running_peak"] == 12 and m["preemptions"] == 2 and m["hit_rate"] == 0.5
-    assert m["kv_mean"] is None and m["prompt"] is None
+    assert m["kv_peak"] == 0.75 and m["running_peak"] == 12 and m["preemptions"] == 2   # peaks: summed
+    assert m["hit_rate"] == 0.5 and m["lookup_hit_rate"] == 0.5 and m["kv_mean"] is None
 
 
 def test_percentiles_interpolate_between_order_statistics():
@@ -233,7 +240,9 @@ class FakeVllm(http.server.BaseHTTPRequestHandler):
     either `content` words or one call of `tool` (with `tool_args`), as vLLM's parsers stream them, with continuous
     usage stats when asked, `delay` s before the first token and `itl` s between tokens, and stops at max_tokens.
     It keeps one prefix cache per cache_salt (the last prompt; `evict` empties it before each request): cached_tokens
-    and the /metrics hit counters come from it. `metrics` is the per-request timing block of the final usage chunk.
+    and the /metrics counters come from it. Like vLLM's, its prompt and cached-prompt counters count each request once,
+    while its prefix-cache lookup counters count every request a second time, as a miss: vLLM looks a request up again
+    at each step it waits for KV space. `metrics` is the per-request timing block of the final usage chunk.
     `fail` holds the chat request numbers (from 1) that get HTTP 500; `status` fails them all."""
 
     protocol_version = "HTTP/1.0"
@@ -256,7 +265,9 @@ class FakeVllm(http.server.BaseHTTPRequestHandler):
                     f'vllm:num_preemptions_total{{engine="0"}} {sv.preemptions}\n'
                     f'vllm:prefix_cache_queries_total{{engine="0"}} {sv.queries}\n'
                     f'vllm:prefix_cache_hits_total{{engine="0"}} {sv.hits}\n'
-                    f'vllm:generation_tokens_total{{engine="0"}} {sv.generated}\n')
+                    f'vllm:generation_tokens_total{{engine="0"}} {sv.generated}\n'
+                    f'vllm:prompt_tokens_total{{engine="0"}} {sv.prompt}\n'
+                    f'vllm:prompt_tokens_cached_total{{engine="0"}} {sv.cached}\n')
         self.send(text, "text/plain")
 
     def do_POST(self):
@@ -270,7 +281,8 @@ class FakeVllm(http.server.BaseHTTPRequestHandler):
             prev = [] if sv.evict else sv.cache.get(body.get("cache_salt"), [])
             hit = next((i for i, (x, y) in enumerate(zip(prev, tokens)) if x != y), min(len(prev), len(tokens)))
             sv.cache[body.get("cache_salt")] = tokens
-            sv.queries, sv.hits = sv.queries + len(tokens), sv.hits + hit
+            sv.queries, sv.hits = sv.queries + 2 * len(tokens), sv.hits + hit
+            sv.prompt, sv.cached = sv.prompt + len(tokens), sv.cached + hit
         if sv.status != 200 or number in sv.fail:
             return self.send_error(sv.status if sv.status != 200 else 500)
         thinking = (body.get("chat_template_kwargs") or {}).get("enable_thinking", True)
@@ -336,6 +348,7 @@ def start_fake(**kw):
         setattr(server, k, v)
     server.lock, server.requests, server.cache, server.chats = threading.Lock(), [], {}, 0
     server.running = server.inflight_tokens = server.queries = server.hits = server.generated = 0
+    server.prompt = server.cached = 0
     server.closed_by_client = 0
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
@@ -526,6 +539,18 @@ def test_warmup_turns_are_recorded_but_not_measured(fake, tmp_path):
     assert level["turns_ok"] == sum(t["status"] == "ok" for t in turns if not t["warmup"]) > 0
     assert all(t["t"] < 4 - 1 + 0.01 for t in turns)   # nothing started in the drain
     assert level["agg_tok_s"] > 0 and level["metrics"]["samples"] > 5
+
+
+def test_the_hit_rate_counts_each_request_once(fake, tmp_path):
+    """hit% is cached prompt tokens over prompt tokens. The lookup counters, which vLLM bumps again while a request
+    waits for KV space (the fake: once more, as a miss), are kept apart."""
+    srv = fake(delay=0.3)   # every request outlives a few polls, so the window sees all of them
+    r, rows = bench(tmp_path, [srv], "--levels", "2", "--turns", "3", "--once", "--budget", "30")
+    assert r.returncode == 0, r.stdout + r.stderr
+    m, turns = rows["level"][0]["metrics"], rows["turn"]
+    expected = sum(t["cached_tokens"] for t in turns) / sum(t["prompt_tokens"] for t in turns)
+    assert 0.3 < expected < 1 and m["hit_rate"] == pytest.approx(expected)
+    assert m["lookup_hit_rate"] == pytest.approx(expected / 2)
 
 
 def test_a_failed_turn_is_recorded_the_rest_go_on_and_the_run_exits_1(fake, tmp_path):

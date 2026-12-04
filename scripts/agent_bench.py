@@ -41,10 +41,12 @@ queue and prefill times when it sends them (--enable-per-request-metrics), and e
 Per level (kind "level", and a table): turns measured, errors and cuts; aggregate tok/s, the tokens generated in the
 measured window (from the warmup to the drain) per second; TTFT and decode percentiles, also by turn and by context
 length; reasoning vs reply tokens; and from /metrics, polled every --metrics-interval s (kind "metrics"): KV-cache
-usage and running and waiting requests (mean and peak), preemptions, and the prefix-cache hit rate
-(prefix_cache_hits_total over prefix_cache_queries_total, in the window). vLLM's KV usage counts only the blocks of
-running requests: an idle session's cached prefix is free to evict, so the hit rate, not the usage, shows when idle
-sessions start losing their prefixes.
+usage and running and waiting requests (mean and peak), preemptions, and the prefix-cache hit rate,
+prompt_tokens_cached_total over prompt_tokens_total in the window (counted once per request; the prefix_cache_hits
+and queries counters count a request again at every step it waits for KV space, so their ratio, kept as
+lookup_hit_rate, is skewed exactly under pressure). vLLM's KV usage counts only the blocks of running requests: an
+idle session's cached prefix is free to evict, so the hit rate, not the usage, shows when idle sessions start losing
+their prefixes.
 
 Exits 1, after every row is written, if any request failed, an endpoint did not answer /v1/models, the prefix does
 not fit --max-context, or a level measured no turn; 2 on usage errors. Stdlib only. Connections go straight to the
@@ -626,8 +628,18 @@ METRIC_LINE = re.compile(r"^(vllm:[A-Za-z0-9_:]+)(?:\{[^}]*\})? (\S+)$", re.M)
 METRICS = {"vllm:kv_cache_usage_perc": ("kv", max), "vllm:num_requests_running": ("running", sum),
            "vllm:num_requests_waiting": ("waiting", sum), "vllm:num_preemptions_total": ("preemptions", sum),
            "vllm:prefix_cache_hits_total": ("hits", sum), "vllm:prefix_cache_queries_total": ("queries", sum),
-           "vllm:generation_tokens_total": ("generated", sum), "vllm:prompt_tokens_total": ("prompt", sum)}
-GAUGES, COUNTERS = ("kv", "running", "waiting"), ("preemptions", "hits", "queries", "generated", "prompt")
+           "vllm:generation_tokens_total": ("generated", sum), "vllm:prompt_tokens_total": ("prompt", sum),
+           "vllm:prompt_tokens_cached_total": ("cached", sum)}
+GAUGES = ("kv", "running", "waiting")
+COUNTERS = ("preemptions", "hits", "queries", "generated", "prompt", "cached")
+
+
+def rates(m):
+    """The hit rates of window metrics: cached prompt tokens per prompt token, counted once per request at its first
+    output; and prefix-cache lookup hits per lookup, which repeat while a request waits for KV space."""
+    m["hit_rate"] = m["cached"] / m["prompt"] if m["cached"] is not None and m["prompt"] else None
+    m["lookup_hit_rate"] = m["hits"] / m["queries"] if m["hits"] is not None and m["queries"] else None
+    return m
 
 
 def parse_metrics(text):
@@ -665,7 +677,7 @@ class Poller(threading.Thread):
 
 def window_metrics(samples, a, b):
     """Gauges' mean and peak over the samples in [a, b]; counters' increase from the last sample at or before a (or
-    the first in the window) to the last in it; the prefix-cache hit rate from those. None where /metrics lacked it."""
+    the first in the window) to the last in it; the hit rates from those. None where /metrics lacked a value."""
     good = [(t, m) for t, m in samples if m]
     inside = [m for t, m in good if a <= t <= b]
     out = {"samples": len(inside)}
@@ -677,13 +689,12 @@ def window_metrics(samples, a, b):
     for k in COUNTERS:
         known = start is not None and end is not None and start[k] is not None and end[k] is not None
         out[k] = max(0.0, end[k] - start[k]) if known else None
-    out["hit_rate"] = out["hits"] / out["queries"] if out["hits"] is not None and out["queries"] else None
-    return out
+    return rates(out)
 
 
 def combine(per_ep):
-    """Several endpoints' window metrics as one: the KV usage of the fullest endpoint, and request counts and counters
-    summed."""
+    """Several endpoints' window metrics as one: the KV usage of the fullest endpoint, request counts and counters
+    summed. The running and waiting peaks are then each endpoint's peak summed: an upper bound on the total's."""
     if len(per_ep) == 1:
         return per_ep[0]
     def known(k):
@@ -691,8 +702,7 @@ def combine(per_ep):
     out = {"kv_mean": max(known("kv_mean"), default=None), "kv_peak": max(known("kv_peak"), default=None)}
     for k in ("samples", "running_mean", "running_peak", "waiting_mean", "waiting_peak", *COUNTERS):
         out[k] = sum(known(k)) if known(k) else None
-    out["hit_rate"] = out["hits"] / out["queries"] if out["hits"] is not None and out["queries"] else None
-    return out
+    return rates(out)
 
 
 # -------------------------------------------------------------------------------------------------------- sessions
