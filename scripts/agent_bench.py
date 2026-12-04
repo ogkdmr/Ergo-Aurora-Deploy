@@ -32,9 +32,11 @@ A level's timeline (--budget s in all). Sessions start staggered over the first 
 in the warmup are recorded but not measured. The turns that start after it are measured, except in the last --grace
 s: there turns still start, so the load stays steady while the measured turns finish, but they are not measured.
 At the budget every request in flight is cut (its connection is closed, so vLLM aborts it). A measured turn cut that
-way is censored: its TTFT and its decode speed so far still count, its length does not. Before each level the
-server must go idle (running + waiting = 0, for at most --settle s). A first request to each endpoint absorbs the
-Triton JIT compiles (--no-jit-warmup skips it).
+way is censored: its TTFT and its decode speed so far still count, its length does not. Cut before its first
+token, its TTFT counts as its wait so far (ttft_censored_s), a lower bound, and so are the TTFT statistics that it
+could raise (lower_bound in the level row, a "≥" in the table). Before each level the server must go idle (running +
+waiting = 0, for at most --settle s). A first request to each endpoint absorbs the Triton JIT compiles
+(--no-jit-warmup skips it).
 
 Per turn (JSONL rows of kind "turn"): TTFT (the first streamed chunk that carries generated text), decode tok/s
 ((completion_tokens - k) / (last chunk - TTFT), where k is the tokens in that first chunk by the continuous usage
@@ -461,11 +463,12 @@ class HTTPError(Exception):
 
 
 class Cut(Exception):
-    """The level's budget ran out while the request was in flight; `reply` holds what had streamed (or None)."""
+    """The level's budget ran out while the request was in flight; `reply` holds what had streamed (or None), `waited`
+    the seconds from the request to the cut."""
 
-    def __init__(self, reply=None):
+    def __init__(self, reply=None, waited=0.0):
         super().__init__("cut at the level's budget")
-        self.reply = reply
+        self.reply, self.waited = reply, waited
 
 
 class Endpoint:
@@ -528,7 +531,7 @@ class Endpoint:
             return reply
         except Exception as e:
             if level is not None and level.cut.is_set() and not isinstance(e, HTTPError):
-                raise Cut(reply) from e
+                raise Cut(reply, max(0.0, level.cut_at - t0)) from e
             raise
         finally:
             if level is not None:
@@ -778,7 +781,9 @@ def run_turn(lv, s, turn):
         r = s.ep.chat(s.body(), lv)
     except Cut as c:   # censored: what it streamed before the cut still tells TTFT, decode speed and throughput
         p = c.reply
-        if p is not None and p.ttft is not None and p.continuous:
+        if p is None or p.ttft is None:   # cut before its first token: its TTFT is longer than its wait
+            rec["ttft_censored_s"] = round(c.waited, 3)
+        elif p.continuous:
             k = p.first_tokens or 1
             rec.update(ttft_s=round(p.ttft, 3), last_s=round(p.last, 3), completion_tokens=p.counted,
                        decode_tok_s=decode_rate(p.counted, k, p.ttft, p.last), prompt_tokens=p.prompt_tokens)
@@ -868,6 +873,7 @@ class Level:
 
     def cut_all(self):
         with self.lock:
+            self.cut_at = now()   # before any request sees the cut: a turn without its first token waited this long
             self.cut.set()
             socks = list(self.active)
         for sock in socks:   # wakes the reading thread: its recv returns, and the request ends as cut
@@ -954,6 +960,14 @@ def dist(xs, qs=(0.5, 0.9, 0.99)):
             **{f"p{round(q * 100)}": pct(xs, q) for q in qs}}
 
 
+def censored_dist(xs, cs, qs=(0.5, 0.9, 0.99)):
+    """dist() of the values xs and the right-censored cs, each known only to exceed its c. Counted at their c, every
+    statistic is a lower bound; "lower_bound" names those that the censored values, however large, could raise."""
+    d, top = dist(xs + cs, qs), max(xs + cs, default=0) + 1
+    up = dist(xs + [top] * len(cs), qs)   # the censored values above all the others
+    return {**d, "censored": len(cs), "lower_bound": [k for k in d if k != "n" and d[k] != up[k]]}
+
+
 def window_tokens(recs, a, b):
     """Completion tokens generated in [a, b] (level time), each turn's spread evenly from its first chunk with text to
     its last chunk. A cut turn counts the tokens it had streamed when cut (known from the continuous usage stats)."""
@@ -995,14 +1009,15 @@ def mean_of(recs, k):
 
 def summarize(lv, pollers, t_run):
     """The level's row. Its measured turns are those that started after the warmup and before the grace: their
-    latency counts whether they finished (ok) or were cut at the budget (censored, if their first token had come);
-    their lengths and cache hits count only when they finished. Throughput and /metrics cover the steady load, from
-    the end of the warmup to the budget."""
+    latency counts whether they finished (ok) or were cut at the budget (censored; before their first token, their
+    TTFT as a lower bound); their lengths and cache hits count only when they finished. Throughput and /metrics cover
+    the steady load, from the end of the warmup to the budget."""
     a, recs = lv.a, lv.records
     w0, w1 = a.warmup, min(a.budget, lv.wall)
     measured = [r for r in recs if r["phase"] == "measured" and r["status"] in ("ok", "cut")]
     done = [r for r in measured if r["status"] == "ok"]
     timed = [r for r in measured if "ttft_s" in r]   # the finished, and the censored after their first token
+    waiting = [r["ttft_censored_s"] for r in measured if "ttft_censored_s" in r]   # cut before it: lower bounds
     mets = [window_metrics(p.samples, lv.t0 + w0, lv.t0 + w1) for p in pollers]
     m = combine(mets)
     cached = [r for r in done if r["cached_tokens"] is not None and r["turn"] > 1]
@@ -1017,7 +1032,7 @@ def summarize(lv, pollers, t_run):
             "t0": round(lv.t0 - t_run, 3), "wall_s": round(lv.wall, 1), "settle_s": round(lv.settle, 1),
             "window_s": [w0, round(w1, 1)], "measured_starts_s": [w0, a.budget - a.grace], "aborted": lv.aborted,
             "turns_ok": len(done), "cut": len(censored),
-            "cut_before_first_token": sum("ttft_s" not in r for r in censored),
+            "cut_before_first_token": len(waiting),
             "errors": sum(r["status"] == "error" for r in recs),
             "turns_warmup": sum(r["phase"] == "warmup" for r in recs),
             "turns_grace": sum(r["phase"] == "grace" for r in recs),
@@ -1025,7 +1040,7 @@ def summarize(lv, pollers, t_run):
             "sessions_ended": {e: sum(r.get("session_end") == e for r in recs) for e in ("turns", "context")},
             "agg_tok_s": window_tokens(recs, w0, w1) / (w1 - w0) if w1 > w0 else None,
             "agg_tok_s_server": m["generated"] / (w1 - w0) if m["generated"] is not None and w1 > w0 else None,
-            "ttft": dist([r["ttft_s"] for r in timed]),
+            "ttft": censored_dist([r["ttft_s"] for r in timed], waiting),
             "decode": dist([r["decode_tok_s"] for r in timed], (0.1, 0.5, 0.9)),
             "prompt": dist([r["prompt_tokens"] for r in timed], (0.5, 1.0)),
             "completion_mean": mean_of(done, "completion_tokens"),
@@ -1045,11 +1060,12 @@ def summarize(lv, pollers, t_run):
             "errors_first": [r["error"] for r in recs if r["status"] == "error"][:5]}
 
 
-def fmt(x, spec, scale=1.0):
-    """format(x * scale, spec), or for None a dash as wide as the spec."""
-    if x is not None:
-        return format(x * scale, spec)
+def fmt(x, spec, scale=1.0, mark=""):
+    """format(x * scale, spec), or for None a dash as wide as the spec. A mark ("≥": a lower bound) leads the number,
+    within the width."""
     width = re.match(r"\d*", spec).group()
+    if x is not None:
+        return format(mark + format(x * scale, spec[len(width):]), f">{width}")
     return format("-", f">{width}") if width else "-"
 
 
@@ -1065,9 +1081,12 @@ def level_line(s):
     m, t, d = s["metrics"], s["ttft"], s["decode"]
     run = f"{fmt(m['running_mean'], '.1f')}/{fmt(m['running_peak'], '.0f')}"
     think = f"{fmt(s['reasoning_mean'], '.0f')}/{fmt(s['reply_mean'], '.0f')}"
+
+    def ttft(q, spec):   # ≥: a lower bound, which the turns cut before their first token could raise
+        return fmt(t[q], spec, mark="≥" if q in t["lower_bound"] else "")
     return (f"{s['level']:>8} {s['turns_ok']:>6} {s['cut']:>4} {s['errors']:>4} {fmt(s['agg_tok_s'], '7.1f')} "
-            f"{fmt(s['agg_tok_s_server'], '6.1f')} {fmt(t['p50'], '9.2f')} {fmt(t['p90'], '6.2f')} "
-            f"{fmt(t['p99'], '6.2f')} {fmt(s['queue_s']['p90'], '10.2f')} {fmt(d['p50'], '8.2f')} "
+            f"{fmt(s['agg_tok_s_server'], '6.1f')} {ttft('p50', '9.2f')} {ttft('p90', '6.2f')} "
+            f"{ttft('p99', '6.2f')} {fmt(s['queue_s']['p90'], '10.2f')} {fmt(d['p50'], '8.2f')} "
             f"{fmt(d['p10'], '5.2f')} {kilo(s['prompt']['mean']):>9} {kilo(s['prompt']['p100']):>6} "
             f"{fmt(m['hit_rate'], '6.1f', 100)} {fmt(s['prefix_lost'], '5.0f')} {fmt(m['kv_peak'], '7.1f', 100)} "
             f"{run:>12} {fmt(m['waiting_peak'], '9.0f')} {fmt(s['preemptions_level'], '8.0f')} {think:>12} "

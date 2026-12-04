@@ -244,7 +244,8 @@ class FakeVllm(http.server.BaseHTTPRequestHandler):
     and the /metrics counters come from it. Like vLLM's, its prompt and cached-prompt counters count each request once,
     while its prefix-cache lookup counters count every request a second time, as a miss: vLLM looks a request up again
     at each step it waits for KV space. `metrics` is the per-request timing block of the final usage chunk.
-    `fail` holds the chat request numbers (from 1) that get HTTP 500; `status` fails them all."""
+    `fail` holds the chat request numbers (from 1) that get HTTP 500; `status` fails them all. Those in `stall` get no
+    answer for 20 s, as requests queued past the budget."""
 
     protocol_version = "HTTP/1.0"
 
@@ -286,6 +287,8 @@ class FakeVllm(http.server.BaseHTTPRequestHandler):
             sv.prompt, sv.cached = sv.prompt + len(tokens), sv.cached + hit
         if sv.status != 200 or number in sv.fail:
             return self.send_error(sv.status if sv.status != 200 else 500)
+        if number in sv.stall:
+            return time.sleep(20)
         thinking = (body.get("chat_template_kwargs") or {}).get("enable_thinking", True)
         events = [("role", "")] + [("reasoning", f"r{i} ") for i in range(sv.reasoning if thinking else 0)]
         if sv.tool:
@@ -344,7 +347,7 @@ def start_fake(**kw):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeVllm)
     server.daemon_threads = True
     defaults = dict(max_len=131072, reasoning=6, content=5, tool="Read", tool_args='{"file_path": "/workspace/a.py"}',
-                    delay=0.0, itl=0.0, status=200, fail=set(), metrics=None, preemptions=0, evict=False)
+                    delay=0.0, itl=0.0, status=200, fail=set(), stall=set(), metrics=None, preemptions=0, evict=False)
     for k, v in {**defaults, **kw}.items():
         setattr(server, k, v)
     server.lock, server.requests, server.cache, server.chats = threading.Lock(), [], {}, 0
@@ -534,6 +537,22 @@ def test_the_budget_cuts_turns_in_flight_and_their_latency_still_counts(fake, tm
     assert srv.closed_by_client == 3
 
 
+def test_turns_cut_before_their_first_token_bound_the_ttft_from_below(fake, tmp_path):
+    """A request still queued at the budget is a right-censored TTFT: it counts at its wait so far, and the statistics
+    it could raise are lower bounds. Left out, the slowest turns would make the tail look better under overload."""
+    srv = fake(stall={4})   # three answer at once, the fourth waits past the budget
+    r, rows = bench(tmp_path, [srv], "--levels", "4", "--turns", "1", "--once", "--budget", "2.5")
+    assert r.returncode == 0, r.stdout + r.stderr
+    (cut,) = [t for t in rows["turn"] if t["status"] == "cut"]
+    assert "ttft_s" not in cut and 2 < cut["ttft_censored_s"] < 3   # from its request to the cut
+    level, ttft = rows["level"][0], rows["level"][0]["ttft"]
+    assert level["cut_before_first_token"] == ttft["censored"] == 1 and ttft["n"] == 4
+    assert ttft["lower_bound"] == ["mean", "p90", "p99"] and ttft["p99"] > 2 > ttft["p50"]   # p50: among the answered
+    lines = r.stdout.splitlines()
+    p50, p90, p99 = lines[lines.index(ab.HEADER) + 1].split()[6:9]
+    assert not p50.startswith("≥") and p90.startswith("≥") and p99.startswith("≥")
+
+
 def test_turns_of_the_warmup_and_the_grace_keep_the_load_but_are_not_measured(fake, tmp_path):
     srv = fake(tool=None, content=3)
     r, rows = bench(tmp_path, [srv], "--levels", "2", "--turns", "100", "--budget", "4", "--warmup", "1.5",
@@ -661,13 +680,14 @@ def test_a_level_line_keeps_its_columns_without_metrics():
     """A server without /metrics (or a level with no turn) prints dashes as wide as the numbers they stand for."""
     full = {"level": 64, "turns_ok": 250, "errors": 0, "cut": 3, "agg_tok_s": 301.5, "agg_tok_s_server": 300.2,
             "aborted": False,
-            "ttft": {"p50": 1.2, "p90": 3.4, "p99": 9.9}, "decode": {"p50": 4.8, "p10": 3.9},
+            "ttft": {"p50": 1.2, "p90": 3.4, "p99": 9.9, "lower_bound": ["p99"]}, "decode": {"p50": 4.8, "p10": 3.9},
             "prompt": {"mean": 21000, "p100": 41000}, "reasoning_mean": 310, "reply_mean": 80,
             "tool_call_share": 0.9, "starved": 2, "preemptions_level": 0, "prefix_lost": 1,
             "queue_s": {"p90": 0.42},
             "metrics": {"hit_rate": 0.97, "kv_peak": 0.62, "running_mean": 57.1, "running_peak": 64,
                         "waiting_peak": 3}}
-    empty = {**full, "agg_tok_s": None, "agg_tok_s_server": None, "ttft": dict.fromkeys(full["ttft"]),
+    empty = {**full, "agg_tok_s": None, "agg_tok_s_server": None,
+             "ttft": {**dict.fromkeys(full["ttft"]), "lower_bound": []},
              "decode": dict.fromkeys(full["decode"]),
              "prompt": dict.fromkeys(full["prompt"]), "reasoning_mean": None, "reply_mean": None,
              "tool_call_share": None, "preemptions_level": None, "metrics": dict.fromkeys(full["metrics"]),
