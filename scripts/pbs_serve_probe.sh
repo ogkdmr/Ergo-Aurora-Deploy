@@ -133,7 +133,7 @@ stop_server() {  # bounded: SIGTERM the server's process group, SIGKILL after 60
     echo "server group $SPID ignored SIGTERM for 60 s; SIGKILL" | tee -a $S
     kill -KILL -- -$SPID 2>/dev/null; sleep 5
   fi
-  pkill -KILL -u $USER -f 'vllm serve|vllm.entrypoints|VLLM::' 2>/dev/null   # stragglers outside the group
+  pkill -KILL -s $SPID 2>/dev/null   # stragglers that left the group: only this server's session, never others'
   sleep 20   # let oneCCL/Level Zero release the devices
 }
 

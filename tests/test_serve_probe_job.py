@@ -1,7 +1,7 @@
 """scripts/pbs_serve_probe.sh run outside PBS against stub servers: its exit status must say whether
 the checks passed (Copilot on PR #18). Needs the Aurora module environment (the job sources
-scripts/env.sh); skipped elsewhere. `sleep` is stubbed for speed and `pkill` for safety: the job's
-straggler sweep would kill this user's real vLLM processes on a login node."""
+scripts/env.sh); skipped elsewhere. `sleep` is stubbed for speed. `pkill` is the real one: the job may
+only sweep the session of the server it started, which the foreign-server test checks."""
 import os
 import shutil
 import socket
@@ -30,12 +30,41 @@ class Handler(BaseHTTPRequestHandler):
         pass
 HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
 """
+# A server's worker that left its process group but not its session (argv[1]: where to write its pid).
+STRAGGLER = """\
+import os, sys, time
+os.setpgid(0, 0)
+with open(sys.argv[1], "w") as f:
+    f.write(str(os.getpid()))
+time.sleep(300)
+"""
 
 
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+def wait_listening(port: int):
+    for _ in range(100):
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
+            return
+        except OSError:
+            time.sleep(0.1)
+    raise TimeoutError(f"nothing listens on {port}")
+
+
+def gone(pid: int) -> bool:
+    """The process has exited (and been reaped), within a few seconds."""
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.1)
+    return False
 
 
 class Job:
@@ -45,17 +74,14 @@ class Job:
         self.tmp, self.repo = tmp, tmp / "repo"
         shutil.copytree(REPO / "scripts", self.repo / "scripts", ignore=shutil.ignore_patterns("__pycache__"))
         (tmp / "stub_server.py").write_text(STUB_SERVER)
+        (tmp / "straggler.py").write_text(STRAGGLER)
         self.bin = tmp / "bin"
         self.bin.mkdir()
-        for name in ("sleep", "pkill"):
-            self.script(self.bin / name, f'#!/bin/sh\necho {name} "$@" >> {tmp}/stub_calls\n')
+        self.script(self.bin / "sleep", "#!/bin/sh\n")
         self.script(tmp / "exaforge" / "scripts" / "vllm_probe.py", "import sys\nsys.exit(0)\n")
         self.env = {k: v for k, v in os.environ.items() if k not in ("ERGO_PYTHON", "PYTHONPATH", "VLLM_PLUGINS")}
         self.env.update(PATH=f"{self.bin}:{os.environ['PATH']}", PBS_O_WORKDIR=str(self.repo), PBS_JOBID="1.test",
                         VARIANTS="installed", TESTS="0", AGENTS="0", EXAFORGE=str(tmp / "exaforge"))
-        r = subprocess.run(["zsh", "-c", f"source {self.repo}/scripts/env.sh >/dev/null 2>&1; rehash; command -v pkill"],
-                           capture_output=True, text=True, env=self.env, timeout=300)
-        assert r.stdout.strip() == str(self.bin / "pkill"), "the job would run the real pkill"
 
     @staticmethod
     def script(path: Path, text: str):
@@ -116,26 +142,36 @@ def test_job_runs_its_tests_from_the_checkout_even_with_ergo_python_set(job):
     assert "1 passed" in r.summary
 
 
-def test_job_refuses_a_server_that_was_already_running(job):
-    """A server outside the job's session answers /health first: the job must not probe it."""
+def test_job_refuses_a_foreign_server_and_leaves_it_running(job):
+    """A server outside the job's session answers /health first: the job must not probe it, nor kill it.
+    It is a real same-user process whose command line matches the old user-wide straggler sweep,
+    `pkill -u $USER -f 'vllm serve|...'`, which killed it (Copilot P1)."""
     port = free_port()
-    other = subprocess.Popen([sys.executable, str(job.tmp / "stub_server.py"), str(port)], start_new_session=True)
+    other = subprocess.Popen([sys.executable, str(job.tmp / "stub_server.py"), str(port), "vllm", "serve"],
+                             start_new_session=True)
     try:
-        for _ in range(100):
-            try:
-                socket.create_connection(("127.0.0.1", port), timeout=1).close()
-                break
-            except OSError:
-                time.sleep(0.1)
+        wait_listening(port)
         job.serve("exec /bin/sleep 300")  # our "server" stays alive but never listens
         job.script(job.repo / "scripts" / "probe_api.py", "print('PASS stub')\n")
         r = job.run(port=port)
+        survived = other.poll() is None
     finally:
         other.kill()
         other.wait()
     assert r.returncode == 1, r.summary
     assert f"FAIL [installed] port {port} is served by a process outside this server's session" in r.summary
     assert "probe_api" not in r.summary
+    assert survived, "the job killed a server it did not start"
+
+
+def test_stop_server_sweeps_stragglers_of_its_own_session(job):
+    """A worker that left the server's process group, but not its session, is still killed."""
+    pidfile = job.tmp / "straggler.pid"
+    job.serve(f"python3 {job.tmp}/straggler.py {pidfile} &\nexec python3 {job.tmp}/stub_server.py $PORT")
+    job.script(job.repo / "scripts" / "probe_api.py", "print('PASS stub')\n")
+    r = job.run()
+    assert r.returncode == 0, r.summary
+    assert gone(int(pidfile.read_text())), "a straggler of the server's session survived"
 
 
 def test_job_passes_when_every_check_passes(job):
