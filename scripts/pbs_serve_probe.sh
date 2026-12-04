@@ -288,6 +288,7 @@ run_agents() {  # $1 = variant dir
 VARIANTS=(${=VARIANTS:-eager})
 VARIANTS=(${VARIANTS/#%quality/quality_bf16 quality_fp8}); VARIANTS=(${=VARIANTS})   # the `quality` pair
 VARIANTS=(${VARIANTS/#%hfref/hfref_bf16 hfref_fp32head}); VARIANTS=(${=VARIANTS})   # the `hfref` pair
+VARIANTS=(${VARIANTS/#%headbench/bench_bf16head bench_fp32head}); VARIANTS=(${=VARIANTS})   # the `headbench` pair
 HFREF=${HFREF_REFERENCE:-$OUT/hfref/hf_ref.json}   # the transformers reference: this job's, or an earlier job's
 if (( ${VARIANTS[(I)hfref*]} )); then   # before any server: the reference needs a tile to itself
   if [[ -z $HFREF_REFERENCE ]]; then
@@ -321,6 +322,10 @@ for v in $VARIANTS; do
                   VENV=(ERGO_MAX_MODEL_LEN=${ERGO_MAX_MODEL_LEN:-1048576});;   # e.g. NEEDLE_LENGTHS=256k,512k,1000k
     hfref_bf16)   ERGO_GRAPHS=0; EXTRA=(); STEPS="hfref";;   # #6: vs transformers' Ergo, the plugin's BF16 logits
     hfref_fp32head) ERGO_GRAPHS=0; EXTRA=(--hf-overrides '{"head_dtype":"float32"}'); STEPS="hfref";;   # FP32 logits
+    # What FP32 logits cost in decode and prefill: the same serving bench with BF16 and with FP32 logits
+    # (VARIANTS=headbench runs both; BENCH_LEVELS as for `graphs`).
+    bench_bf16head) ERGO_GRAPHS=0; EXTRA=(); STEPS="bench";;
+    bench_fp32head) ERGO_GRAPHS=0; EXTRA=(--hf-overrides '{"head_dtype":"float32"}'); STEPS="bench";;
     *) fail "unknown variant $v"; continue;;
   esac
   if [[ $STEPS == hfref && ! -s $HFREF ]]; then
