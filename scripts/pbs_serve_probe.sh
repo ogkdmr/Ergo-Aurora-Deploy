@@ -60,6 +60,8 @@ run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, EXTRA and STEPS
     kill -0 $SPID 2>/dev/null || { fail "[$v] SERVER DIED (see $v/serve.log)"; stop_server; return 1; }
     (( SECONDS - t0 > 1800 )) && { fail "[$v] HEALTH TIMEOUT"; stop_server; return 1; }
   done
+  server_is_ours || { fail "[$v] port $PORT is served by a process outside this server's session (one was already running?)"
+                      stop_server; return 1; }
   echo "[$v] healthy after $((SECONDS - t0)) s" | tee -a $S
   grep -h -E "GPU KV cache size|Maximum concurrency|CUDAGraph memory" $V/serve.log | sed 's/^.*\] //' | sort -u | head -4 >> $S
 
@@ -115,6 +117,12 @@ run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, EXTRA and STEPS
   curl -s localhost:$PORT/metrics > $V/metrics.txt
   grep -E "^vllm:(prefix_cache_(hits|queries)_total|num_preemptions_total)" $V/metrics.txt >> $S
   stop_server
+}
+
+server_is_ours() {  # every process listening on $PORT is in the session that setsid made for our server
+  local pids=($(ss -Hltnp "sport = :$PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)) p
+  (( ${#pids} )) || return 1   # nothing, or only other users' processes (ss shows their pids to root only)
+  for p in $pids; do [[ $(ps -o sid= -p $p | tr -d ' ') == $SPID ]] || return 1; done
 }
 
 stop_server() {  # bounded: SIGTERM the server's process group, SIGKILL after 60 s

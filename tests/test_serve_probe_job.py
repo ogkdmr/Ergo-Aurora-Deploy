@@ -6,6 +6,8 @@ import os
 import shutil
 import socket
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -101,6 +103,28 @@ def test_job_fails_when_the_tests_fail(job):
     r = job.run(TESTS="1")  # the copy has no tests/: pytest exits 4
     assert r.returncode == 1, r.summary
     assert "FAIL pytest" in r.summary
+
+
+def test_job_refuses_a_server_that_was_already_running(job):
+    """A server outside the job's session answers /health first: the job must not probe it."""
+    port = free_port()
+    other = subprocess.Popen([sys.executable, str(job.tmp / "stub_server.py"), str(port)], start_new_session=True)
+    try:
+        for _ in range(100):
+            try:
+                socket.create_connection(("127.0.0.1", port), timeout=1).close()
+                break
+            except OSError:
+                time.sleep(0.1)
+        job.serve("exec /bin/sleep 300")  # our "server" stays alive but never listens
+        job.script(job.repo / "scripts" / "probe_api.py", "print('PASS stub')\n")
+        r = job.run(port=port)
+    finally:
+        other.kill()
+        other.wait()
+    assert r.returncode == 1, r.summary
+    assert f"FAIL [installed] port {port} is served by a process outside this server's session" in r.summary
+    assert "probe_api" not in r.summary
 
 
 def test_job_passes_when_every_check_passes(job):
