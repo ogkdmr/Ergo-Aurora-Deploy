@@ -5,6 +5,8 @@ import json
 import os
 
 import pytest
+
+pytest.importorskip("vllm", reason="needs vLLM (Aurora frameworks module)")
 import torch
 from safetensors import safe_open
 

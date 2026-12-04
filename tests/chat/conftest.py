@@ -2,13 +2,16 @@
 
 `tiny` is a small SentencePiece model trained like the released one (CONTROL framing
 pieces, byte fallback), as in vLLM PR #71117's tests. `ergo` is the real tokenizer from
-$MODEL; tests using it are skipped when tokenizer.model is missing.
+$MODEL; tests using it are skipped when tokenizer.model is missing. All of them run vLLM's own
+tokenizer, renderer and parser code, so they are skipped where vLLM is not installed (e.g. CI).
 """
 import io
 import os
 from pathlib import Path
 
 import pytest
+
+pytest.importorskip("vllm", reason="needs vLLM (Aurora frameworks module)")
 import sentencepiece as spm
 
 from vllm_ergo_xpu.tokenizer import CONTROL_PIECES, ErgoTokenizer

@@ -1,6 +1,8 @@
 """Fused Triton kernels (triton_ops.py) vs. the eager torch ops they replace.
 Needs one XPU tile; shapes are Ergo's per-rank shapes at TP=4."""
 import pytest
+
+pytest.importorskip("triton", reason="needs triton-xpu (Aurora frameworks module)")
 import torch
 
 from vllm_ergo_xpu import ops, triton_ops
