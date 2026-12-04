@@ -11,8 +11,12 @@
 # Steps: `aegis launch` in this allocation -> on EVERY endpoint, ExaForge `vllm_probe.py smoke`
 # (plus, for Ergo, scripts/probe_api.py and `--expect-reasoning`) -> shutdown.
 # KVCAP=1 adds a KV-capacity probe (KV_LEN, KV_CAP_LEVELS, KV_MAX_TOKENS) on the first endpoint.
+# BENCH=1 then runs the agent workload, scripts/agent_bench.py (issues #15, #16), on the first endpoint, as
+# pbs_serve_probe.sh's agent_bench variant does on one node: AGENT_LEVELS concurrent sessions (default
+# "8 16 32 64"), AGENT_BUDGET s per level (540), workload seed AGENT_SEED (1), other flags in AGENT_ARGS.
 # For multi-node instances submit with -l select=<nodes>, e.g. the 2-node Ergo layout:
 #   qsub -l select=2 -v AEGIS_CONFIG=$HOME/wt/aegis-ergo/configs/ergo_2node.yaml,KVCAP=1 ...
+#   qsub -l select=2 -v AEGIS_CONFIG=$HOME/wt/aegis-ergo/configs/ergo_2node.yaml,BENCH=1 ...
 # SERVED is the served model name (default ergo). For another model, e.g. the gpt-oss
 # regression: -v AEGIS_CONFIG=$HOME/wt/aegis-ergo/configs/gpt_oss_module.yaml,SERVED=openai/gpt-oss-120b
 # Results: logs/aegis/<jobid>/ (summary.txt first).
@@ -72,6 +76,19 @@ if [[ ${KVCAP:-0} == 1 ]]; then   # KV capacity on the first endpoint (issues #7
   echo "exit $? $(cut -c1-260 $OUT/kv_cap.jsonl 2>/dev/null)" | tee -a $S
   grep -h -E "GPU KV cache size|Maximum concurrency" $OUT/logs/*.out $OUT/logs/*.err 2>/dev/null \
       | sed 's/^.*\] //' | sort -u | head -4 >> $S
+fi
+
+if [[ ${BENCH:-0} == 1 ]]; then   # the agent workload on the first endpoint (issues #15, #16)
+  EP=$(head -1 $OUT/endpoints.txt)
+  levels=${${AGENT_LEVELS:-8 16 32 64}// /,}; budget=${AGENT_BUDGET:-540}
+  step "agent_bench on $EP: sessions $levels, $budget s per level${AGENT_ARGS:+, $AGENT_ARGS}"
+  # agent_bench.py stops each level at its budget; this bound (plus settling and the JIT warmup) only catches a hang
+  timeout $(( ${#${(s:,:)levels}} * (budget + 90) + 300 )) $PY $REPO/scripts/agent_bench.py http://$EP \
+      --model $SERVED --levels $levels --budget $budget --seed ${AGENT_SEED:-1} ${=AGENT_ARGS} \
+      --out $OUT/agent_bench.jsonl > $OUT/agent_bench.log 2>&1
+  echo "agent_bench exit $?" | tee -a $S
+  sed -n '/^sessions  turns/,/^$/p; /^sessions  context/,/^$/p; /^agent_bench:/p' $OUT/agent_bench.log \
+      | cut -c1-200 >> $S
 fi
 
 step "shutdown"
