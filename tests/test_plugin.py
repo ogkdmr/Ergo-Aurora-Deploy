@@ -42,9 +42,24 @@ def test_supports_vllm_0_26(version):
     assert vllm_ergo_xpu.supports_vllm(version)
 
 
-@pytest.mark.parametrize("version", ["0.25.2", "0.27.0", "0.27.0.dev0", "1.26.0", "unknown", ""])
+@pytest.mark.parametrize("version", ["0.25.2", "0.27.0", "0.27.0.dev0", "1.26.0", "unknown", "", None, 0.26])
 def test_rejects_other_vllm(version):
     assert not vllm_ergo_xpu.supports_vllm(version)
+
+
+def test_a_non_string_version_is_unsupported_with_any_packaging(monkeypatch):
+    """packaging 26.3 raises InvalidVersion for a non-string, but 26.0 raises TypeError; the guard must not."""
+    import packaging.version
+
+    class AsInPackaging26(packaging.version.Version):
+        def __init__(self, version):
+            if not isinstance(version, str):
+                raise TypeError(f"expected string or bytes-like object, got {type(version).__name__!r}")
+            super().__init__(version)
+
+    monkeypatch.setattr(packaging.version, "Version", AsInPackaging26)
+    assert not vllm_ergo_xpu.supports_vllm(None) and not vllm_ergo_xpu.supports_vllm(0.26)
+    assert vllm_ergo_xpu.supports_vllm("0.26.1.dev0+g568afb3a1.d20260803")
 
 
 @pytest.fixture
@@ -87,6 +102,14 @@ def test_version_warning_comes_before_any_vllm_api_import(plugin_log, monkeypatc
         vllm_ergo_xpu.register()
     (warning,) = {r.getMessage() for r in plugin_log.records if r.levelno == logging.WARNING}
     assert "vLLM 0.27.0" in warning
+
+
+def test_a_vllm_without_a_version_still_gets_the_warning(plugin_log, monkeypatch):
+    monkeypatch.setitem(sys.modules, "vllm", types.ModuleType("vllm"))  # no __version__, no APIs
+    with pytest.raises(ImportError):  # from the missing APIs, after the warning
+        vllm_ergo_xpu.register()
+    (warning,) = {r.getMessage() for r in plugin_log.records if r.levelno == logging.WARNING}
+    assert "this is vLLM unknown" in warning
 
 
 def test_register_maps_model_type_ergo_to_ergo_config(monkeypatch):

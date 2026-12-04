@@ -12,13 +12,14 @@ logger = logging.getLogger("vllm.ergo_xpu")
 
 
 def supports_vllm(version: str) -> bool:
-    """Whether vLLM `version` is in SUPPORTED_VLLM. Dev and local builds count (0.26.1.dev0+g568afb3a1)."""
+    """Whether vLLM `version` is in SUPPORTED_VLLM. Dev and local builds count (0.26.1.dev0+g568afb3a1);
+    anything that is not a version string does not."""
     from packaging.specifiers import SpecifierSet
     from packaging.version import InvalidVersion, Version
 
     try:
         return SpecifierSet(SUPPORTED_VLLM).contains(Version(version), prereleases=True)
-    except InvalidVersion:
+    except (InvalidVersion, TypeError):
         return False
 
 
@@ -52,10 +53,11 @@ def register() -> None:
     import vllm
 
     # Before any vLLM API import: an incompatible vLLM may fail one, and should still get this warning.
-    if not supports_vllm(vllm.__version__):
+    vllm_version = getattr(vllm, "__version__", "unknown")
+    if not supports_vllm(vllm_version):
         logger.warning(
             "vllm-ergo-xpu %s supports vLLM %s, but this is vLLM %s. The plugin uses internal vLLM APIs, "
-            "so expect import or runtime errors.", __version__, SUPPORTED_VLLM, vllm.__version__)
+            "so expect import or runtime errors.", __version__, SUPPORTED_VLLM, vllm_version)
     from transformers import AutoConfig
     from vllm import ModelRegistry
 
@@ -74,4 +76,4 @@ def register() -> None:
         )
     _register_chat()
     logger.info("vllm-ergo-xpu %s registered ErgoForCausalLM and the ergo tokenizer, renderer and parsers "
-                "(vLLM %s)", __version__, vllm.__version__)
+                "(vLLM %s)", __version__, vllm_version)
