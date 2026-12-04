@@ -81,9 +81,10 @@ fi
 if [[ ${BENCH:-0} == 1 ]]; then   # the agent workload on the first endpoint (issues #15, #16)
   EP=$(head -1 $OUT/endpoints.txt)
   levels=${${AGENT_LEVELS:-8 16 32 64}// /,}; budget=${AGENT_BUDGET:-540}
+  nlev=(${(s:,:)levels})   # an array: ${#...} of a one-element split counts its characters
   step "agent_bench on $EP: sessions $levels, $budget s per level${AGENT_ARGS:+, $AGENT_ARGS}"
   # agent_bench.py stops each level at its budget; this bound (plus settling and the JIT warmup) only catches a hang
-  timeout $(( ${#${(s:,:)levels}} * (budget + 90) + 300 )) $PY $REPO/scripts/agent_bench.py http://$EP \
+  timeout $(( ${#nlev} * (budget + 90) + 300 )) $PY $REPO/scripts/agent_bench.py http://$EP \
       --model $SERVED --levels $levels --budget $budget --seed ${AGENT_SEED:-1} ${=AGENT_ARGS} \
       --out $OUT/agent_bench.jsonl > $OUT/agent_bench.log 2>&1
   echo "agent_bench exit $?" | tee -a $S

@@ -165,9 +165,10 @@ run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, VENV (the server's own e
   fi
   if has_step agentbench; then   # agent workload (#15, #16): concurrent multi-turn sessions with tools, per level
     local levels=${${AGENT_LEVELS:-8 16 32 64}// /,} budget=${AGENT_BUDGET:-540}
+    local -a nlev=(${(s:,:)levels})   # an array: ${#...} of a one-element split counts its characters
     step "[$v] agent_bench (sessions $levels, $budget s per level${AGENT_ARGS:+, $AGENT_ARGS})"
     # the bench stops each level at its budget; this bound (plus settling and the JIT warmup) only catches a hang
-    timeout $(( ${#${(s:,:)levels}} * (budget + 90) + 300 )) python3 scripts/agent_bench.py http://localhost:$PORT \
+    timeout $(( ${#nlev} * (budget + 90) + 300 )) python3 scripts/agent_bench.py http://localhost:$PORT \
         --levels $levels --budget $budget --seed ${AGENT_SEED:-1} ${=AGENT_ARGS} --out $V/agent_bench.jsonl \
         > $V/agent_bench.log 2>&1
     rc=$?
