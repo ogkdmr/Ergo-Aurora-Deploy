@@ -370,3 +370,27 @@ Copilot found three bugs in the #20 fixes. Each is fixed by its own commit, and 
 - **Recovery dropped typed text** (P2). With `ERGO_PARSER_RECOVER=1`, a `<ctrl2>` the model typed in an argument was dropped non-streaming. The non-streaming reasoning pass now reads the ids. Any pass without them (the tool pass re-parses text) runs without the recovery's rules.
 - **A call named `123` failed the request** (P2), even with `tool_choice: "none"`: vLLM built a `FunctionCall` from it, which raised. A name that is not a string is now no call, and the reasoning pass applies `tool_choice: "none"` before it builds any call.
 - **Tests:** frameworks 393 passed, 29 skipped; CPU CI 95 passed, 18 skipped. The node corpus replays clean in full (`ERGO_NODE_CORPUS=all`).
+
+## 2026-12-04: strict thinking, ported from upstream vLLM (#20; branch `strict-thinking`)
+- **Why:** the parser fixes repair #20's malformed outputs after the fact: a turn that ends inside reasoning, and a call opened while reasoning. Upstream vLLM prevents both at sampling. It serves Ergo with `ErgoStrictThinkingLogitsProcessor` (PR #71117), which the plugin had not ported.
+- **Upstream's rule:**
+  - A request reasons while its prompt ends with `<ctrl1>`, until the first `<ctrl2>` it samples. A resumed request's output counts too.
+  - While it reasons, every special id but `<ctrl2>` is masked, and `<ctrl2>` too while the block is empty.
+  - `ErgoForCausalLMConfig` adds the processor to `model_config.logits_processors` whenever the Ergo tokenizer is in use, so upstream serves Ergo with it always on.
+  - It is a Model Runner V2 processor and handles speculative-decoding drafts.
+- **The port** (`vllm_ergo_xpu/strict_thinking.py`) uses vLLM 0.26's V1 `LogitsProcessor`, since 0.26 runs Ergo (MoE) on the V1 runner, and the plugin adds it the way upstream does.
+  - **Why `apply()` reads the new ids, not `update_state()`:** with async scheduling (on in job 9160006) the last sampled id is a `-1` placeholder until the runner fills it in, just before sampling. Read earlier, the step after `<ctrl2>` would be masked, and `<ctrl2><ctrl3>` impossible.
+  - **Why `logits_processors` and not an entry point:** the runner fills placeholders in only when a processor is listed in `model_config.logits_processors`.
+  - **Cost per decode step:** nothing without a reasoning request. Otherwise it reads each one's new ids and does one `index_put_` over its 104 special ids, on index tensors rebuilt only when the rows change.
+  - **Off where vLLM 0.26 wouldn't run it,** with a warning: speculative decoding (refuses to start with a custom processor) and the V2 runner (would ignore it).
+  - **The switch:** `ERGO_STRICT_THINKING`, on by default; `serve_ergo.sh` exports it.
+- **With it on, the parser fallbacks never fire:** the promotion needs the end token, which can't be sampled while reasoning, and the recovery never sees a `<ctrl3>` there. The parser fixes still cover a server with it off.
+- **What it changes beyond #20:** 508 of job 9160006's 2,137 outputs (507 answers, one call) closed an empty reasoning block with `<ctrl2>` as their first token. Strict thinking makes them write at least one reasoning token first, which fits the model card's "Ergo always reasons". The node run should show what it does to length and answers.
+- **Node check:** `qsub -A <project> -v VARIANTS=toolcall,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh` (about 25 min) serves with it.
+  - `VARIANTS="toolcall toolcall_nostrict"` adds job 9160006's server for a same-node comparison (about 45 min).
+  - Expect `no_ctrl2` and `ctrl3_in_reasoning` to be 0. Watch `truncated` and `finish length` (`max_tokens` 2048) for reasoning that won't stop, and the mean new tokens.
+- **Tests:** frameworks 412 passed, 29 skipped; CPU CI 96 passed, 19 skipped.
+  - The rule on synthetic logits and histories, and vLLM's own `InputBatch` and `Sampler` on CPU, with and without async placeholders.
+  - The config hook, and the real `ModelConfig` of `test_llm_chat`.
+  - The `toolcall_nostrict` variant.
+- **Recommendation:** keep it on, as upstream serves Ergo, unless the node run shows reasoning running into `max_tokens`.
