@@ -157,3 +157,15 @@ plugin, kernels and serving recipe.
 - **Merged `chat-features` into `main`** (cec8544): tokenizer, renderer, parsers, serving scripts and probes. CPU suite 66 passed, 29 GPU tests skipped. README gains "Serving agents": recipe, compatibility matrix, limits, capacity and load numbers.
 - **ExaForge PRs #23/#24:** three Copilot review rounds. 11 findings, all valid, all fixed with regression tests. Round 3: no open issues on either PR.
 - **Aegis PR #7:** draft, 165 tests. The `aegis-ergo` conda env is created for node validation (`~/.conda/envs/aegis-ergo`, editable install of `~/wt/aegis-ergo`).
+
+## 2026-12-04: Ergo launched through Aegis (jobs 9158862, 9158909)
+- **`scripts/pbs_aegis_validate.sh`:** runs `aegis launch` (branch `ergo-support`, env `~/.conda/envs/aegis-ergo`) inside a debug allocation, then the API probe and ExaForge's `smoke --expect-reasoning`.
+- **9158862 failed, on two Aegis bugs**, both fixed on the branch (e407dcd, 64ceb9d):
+  - a Hub gating query for the served name `ergo` hung about 9 min on a compute node;
+  - a bare `FileNotFoundError: mpiexec`, because my zsh wrapper had loaded no modules.
+- **9158909 passed.**
+  - **Staging:** 312 GB to /tmp + 314 GB to /dev/shm by MPI broadcast, in 822.6 s (0.76 GB/s), then 32 symlinks.
+  - **Healthy:** in **140.6 s** (vs 560–600 s from Lustre). vLLM's weight load took **32 s vs about 400 s**.
+  - **Checks:** all 12 probe checks and ExaForge smoke pass.
+  - **Trade-off:** on one node the first launch is slower in total (963 s), but restarts and multi-node launches benefit (#9).
+- **Next:** ExaForge integration job (Ergo preset + toy swarm, job 9158967), Aegis gpt-oss regression, faster staging.
