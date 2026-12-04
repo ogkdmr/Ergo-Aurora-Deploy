@@ -49,13 +49,14 @@ def classify(replayer, prompt, out, finish="stop", chunks=(1,)):
 
 
 # class -> (output parts: text and <ctrlN> as N, finish reason, what `stream` and `full` lose today). A turn that never
-# leaves reasoning (truncated, no_ctrl2) answers with its reasoning (ERGO_PARSER_PROMOTE_REASONING, on by default).
+# leaves reasoning and ends with <ctrl100> (no_ctrl2) answers with its reasoning (ERGO_PARSER_PROMOTE_REASONING, on by
+# default); one cut by max_tokens (truncated) doesn't.
 CASES = {
     "call": (["I'll run it.", 2, 3, CALL, 4, 100], "stop", [], []),
     "ctrl3_in_reasoning": ([3, HEAD, 2, TOY_027_ANSWER, 4, 100], "stop",
                            ["call_lost", "call_in_content", "call_in_reasoning"],
                            ["call_lost", "call_in_content", "call_in_reasoning"]),
-    "truncated": (["I should think about this for a while"], "length", [], []),
+    "truncated": (["I should think about this for a while"], "length", ["no_answer"], ["no_answer"]),
     "no_ctrl2": ([f"The output is mraws. {ANSWER}", 100], "stop", [], []),
     "call_no_ctrl3": (["ok", 2, CALL, 4, 100], "stop", ["call_lost", "call_in_content"],
                       ["call_lost", "call_in_content"]),

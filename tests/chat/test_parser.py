@@ -271,3 +271,33 @@ def test_recovery_drops_control_tokens_inside_a_call_body(ergo, streaming, monke
     got = (_stream(parser, ergo, ids, request, ids_of(ergo, "\nAssistant", 0, 1)) if streaming
            else _parse(parser, ergo, ids, request))
     assert got == ("r", "ok", [{"name": "get_weather", "arguments": json.dumps({"city": "Paris"})}])
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("case", ["include_reasoning_false", "cut_by_max_tokens"])
+def test_only_a_finished_turn_with_reasoning_shown_is_promoted(ergo, streaming, case):
+    """Review of #27. A thought cut by max_tokens is not an answer, and a request with include_reasoning false must
+    not get its reasoning back as the answer. Non-streaming, ErgoDelegatingParser hands the reasoning pass the token
+    ids that tell whether the turn ended with <ctrl100>."""
+    request = _request(tools=WEATHER, include_reasoning=case != "include_reasoning_false")
+    ids = ids_of(ergo, "the answer", *([100] if case == "include_reasoning_false" else []))
+    prompt = ids_of(ergo, "\nAssistant", 0, 1)
+    for parser in (_registered_parser(ergo, request), ErgoParser(ergo, request.tools)):
+        _, content, calls = (_stream(parser, ergo, ids, request, prompt) if streaming
+                             else _parse(parser, ergo, ids, request))
+        assert not content and not calls, type(parser).__name__
+
+
+def test_the_server_parses_ergo_with_its_own_composition():
+    """`--reasoning-parser ergo` gets ErgoDelegatingParser, over the same adapters; other parsers are vLLM's."""
+    from vllm.parser.parser_manager import ParserManager
+
+    from vllm_ergo_xpu.parser import ErgoDelegatingParser, ErgoParserReasoningAdapter, ErgoParserToolAdapter
+
+    both = ParserManager.get_parser(tool_parser_name="ergo", reasoning_parser_name="ergo", enable_auto_tools=True)
+    alone = ParserManager.get_parser(reasoning_parser_name="ergo")
+    assert issubclass(both, ErgoDelegatingParser) and issubclass(alone, ErgoDelegatingParser)
+    assert (both.reasoning_parser_cls, both.tool_parser_cls) == (ErgoParserReasoningAdapter, ErgoParserToolAdapter)
+    assert alone.tool_parser_cls is None
+    assert not issubclass(ParserManager.get_parser(tool_parser_name="ergo", enable_auto_tools=True),
+                          ErgoDelegatingParser)

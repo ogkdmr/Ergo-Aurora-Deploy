@@ -278,9 +278,10 @@ scripts/serve_ergo.sh            # on a compute node: TP=4 x PP=3, served model 
 
 It runs `--enable-auto-tool-choice --tool-call-parser ergo --reasoning-parser ergo`. Answers come back in `content` and
 Ergo's reasoning in `reasoning_content`. To turn thinking off, send `chat_template_kwargs: {"enable_thinking": false}`.
-A turn that never closes its reasoning block answers with that text: Ergo sometimes writes its answer without the
-(empty) reasoning block, which left Codex with "no last agent message" (#20; 5 of 356 Codex answer turns in job
-9160006, each the answer itself). Non-streaming responses, and `/v1/responses`' `response.completed`, move the text
+A turn that never closes its reasoning block, and ends with its end token, answers with that text: Ergo sometimes
+writes its answer without the (empty) reasoning block, which left Codex with "no last agent message" (#20; 5 of 356
+Codex answer turns in job 9160006, each the answer itself). A turn cut by `max_tokens` stays reasoning (a thought is
+no answer), and so does every turn of a request with `include_reasoning: false`. Non-streaming responses, and `/v1/responses`' `response.completed`, move the text
 from `reasoning_content` to `content`; a stream has already sent it as reasoning, so it sends it again as content at
 the end. A turn whose reasoning holds a call's `<ctrl3>`/`<ctrl4>` stays reasoning, so that the call's JSON never
 becomes the answer. `ERGO_PARSER_PROMOTE_REASONING=0` keeps every such turn reasoning only, as upstream vLLM's parsers

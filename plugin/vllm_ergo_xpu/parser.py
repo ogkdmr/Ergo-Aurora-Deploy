@@ -8,8 +8,9 @@ An Ergo assistant turn, after the `<ctrl0><ctrl1>` opening of the prompt::
     ...reasoning...<ctrl2>content<ctrl3>{"name":"f","arguments":{...}}<ctrl4>
 
 Stray CONTROL tokens are dropped, and a `<ctrl1>` in content reopens reasoning. A turn that never leaves reasoning
-(no `<ctrl2>`: the model wrote its answer without closing the reasoning block) answers with that text, unless it
-holds a call's `<ctrl3>`/`<ctrl4>` or ERGO_PARSER_PROMOTE_REASONING=0. With ERGO_PARSER_RECOVER=1, a `<ctrl3>` while
+(no `<ctrl2>`: the model wrote its answer without closing the reasoning block) and ends with its end token answers
+with that text, unless it holds a call's `<ctrl3>`/`<ctrl4>`, the request hides reasoning, or
+ERGO_PARSER_PROMOTE_REASONING=0. With ERGO_PARSER_RECOVER=1, a `<ctrl3>` while
 reasoning ends reasoning and opens the call, and control tokens inside a call body are dropped (toy-027's `<ctrl2>`
 after `"arguments":`).
 
@@ -25,6 +26,7 @@ import weakref
 from collections.abc import Sequence
 
 from vllm.entrypoints.openai.engine.protocol import DeltaMessage
+from vllm.parser.abstract_parser import DelegatingParser
 from vllm.parser.engine.adapters import ParserEngineReasoningAdapter, ParserEngineToolAdapter
 from vllm.parser.engine.events import EventType, SemanticEvent
 from vllm.parser.engine.incremental_lexer import CONTENT_TERMINAL, IncrementalLexer
@@ -33,7 +35,8 @@ from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserSt
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
 from vllm.parser.engine.token_id_scanner import PreLexedTerminal, TokenIDScanner
 
-from .tokenizer import FUNCTION_END, FUNCTION_START, INTERACTION_START, REASONING_END, REASONING_START
+from .tokenizer import (FUNCTION_END, FUNCTION_START, INTERACTION_END, INTERACTION_START, REASONING_END,
+                        REASONING_START)
 
 
 def _ergo_arg_converter(raw_call: str, partial: bool) -> str:
@@ -204,9 +207,12 @@ class ErgoParser(ParserEngine):
         self._promote = os.environ.get("ERGO_PARSER_PROMOTE_REASONING", "1") == "1"
         self._reasoning_text: list[str] = []   # streamed so far, while reasoning_only (for the promotion)
         self._single_pass = False
+        self._ended_by_stop: bool | None = None   # whether the last token seen is the end of the turn; None: no ids
+        self._shows_reasoning = True              # the request's include_reasoning, once a request is seen
         super().__init__(_WithoutSpecialTokens(tokenizer), tools, **kwargs)
         self.model_tokenizer = tokenizer
         self._engine = _ErgoStreamingEngine.for_parser(self.parser_engine_config, tokenizer)
+        self._end_of_turn = frozenset({self.vocab[INTERACTION_END], tokenizer.eos_token_id})
 
     def adjust_initial_state_from_prompt(self, prompt_token_ids: Sequence[int]) -> None:
         """Start in content when the prompt tail closes reasoning (thinking off or a
@@ -230,6 +236,31 @@ class ErgoParser(ParserEngine):
         if state == ParserState.CONTENT:
             self._reasoning_ended = True
         self._reasoning_text = []
+        self._ended_by_stop = None
+
+    def _feed(self, delta_text, delta_token_ids):
+        if delta_token_ids:
+            self._ended_by_stop = delta_token_ids[-1] in self._end_of_turn
+        return super()._feed(delta_text, delta_token_ids)
+
+    def _check_skip_tool_parsing(self, request) -> None:
+        self._note_request(request)
+        super()._check_skip_tool_parsing(request)
+
+    def _note_request(self, request) -> None:
+        self._shows_reasoning = getattr(request, "include_reasoning", True) is not False
+
+    def get_streaming_fallback_content(self, text, request):
+        """None. The DelegatingParser calls this, with the request, just before the reasoning adapter's
+        finish_streaming, which promotes: the streaming reasoning pass sees no request otherwise."""
+        self._note_request(request)
+        return None
+
+    def _promotes(self) -> bool:
+        """Whether a turn that never left reasoning answers with its reasoning. Only if it ended with its end token
+        (a thought cut by max_tokens is no answer), and only if the request shows reasoning (include_reasoning false
+        hides it; its copy as the answer would show it)."""
+        return self._promote and self._engine.reasoning_only and self._shows_reasoning and self._ended_by_stop is True
 
     def extract_reasoning_streaming(self, previous_text, current_text, delta_text, previous_token_ids,
                                     current_token_ids, delta_token_ids):
@@ -277,11 +308,12 @@ class ErgoParser(ParserEngine):
         if self._promote and self._engine.reasoning_only and not self._single_pass:
             if delta is not None and delta.reasoning:
                 self._reasoning_text.append(delta.reasoning)
-            if finished and self._reasoning_text:
+            if finished and self._reasoning_text and self._promotes():
                 # The stream already sent this text as reasoning, which can't be taken back: it is sent again as
                 # the answer, as vLLM's NemotronV3 parser does (force_nonempty_content). Holding reasoning back
                 # until the turn shows whether it closes would leave a long-thinking stream silent for minutes.
                 delta = _joined(delta, DeltaMessage(content="".join(self._reasoning_text)))
+            if finished:
                 self._reasoning_text = []
         return delta
 
@@ -292,21 +324,24 @@ class ErgoParser(ParserEngine):
             reasoning, content, info = super()._single_pass_parse(text, token_ids, initial_state=initial_state)
         finally:
             self._single_pass = False
-        if self._promote and self._engine.reasoning_only and reasoning:
+        if reasoning and self._promotes():
             return None, reasoning, info
         return reasoning, content, info
 
-    def reasoning_and_tool_pass_content(self, model_output: str) -> tuple[str | None, str | None]:
+    def reasoning_and_tool_pass_content(self, model_output: str, request=None,
+                                        token_ids: Sequence[int] = ()) -> tuple[str | None, str | None]:
         """The non-streaming reasoning pass of the server's DelegatingParser: this grammar's reasoning, and the
         content for the tool pass, which is the content followed by each call as `<ctrl3>{body}<ctrl4>`.
 
         vLLM's reasoning adapter parses with skip_tool_parsing, which keeps tool markup and dropped tokens as text,
         and the DelegatingParser answers with that text whenever the tool pass finds no call: a stray `<ctrl4>` or
         `<ctrl0>` reached `content` (#20). Here only the calls the tool pass will find again are written back, so
-        the content is clean either way. Like the tool pass, this reads text only: the DelegatingParser passes
-        neither of them the token ids.
+        the content is clean either way. It reads the output's token ids, which ErgoDelegatingParser hands it; the
+        tool pass reads text only.
         """
-        reasoning, content, info = self._single_pass_parse(model_output, [])
+        if request is not None:
+            self._note_request(request)
+        reasoning, content, info = self._single_pass_parse(model_output, token_ids)
         found = {call.id for call in info.tool_calls}
         calls = "".join(f"{FUNCTION_START}{slot.args}{FUNCTION_END}" for slot in self._tool_slots if slot.id in found)
         return reasoning, (content or "") + calls or None
@@ -319,9 +354,11 @@ class ErgoParserReasoningAdapter(ParserEngineReasoningAdapter):
     found, streaming the raw rest of the turn (see ErgoParser)."""
 
     _parser_engine_cls = ErgoParser
+    output_token_ids: Sequence[int] = ()   # for the next extract_reasoning, set by ErgoDelegatingParser.parse
 
     def extract_reasoning(self, model_output, request):
-        return self._parser_engine.reasoning_and_tool_pass_content(model_output)
+        ids, self.output_token_ids = self.output_token_ids, ()
+        return self._parser_engine.reasoning_and_tool_pass_content(model_output, request, ids)
 
     def extract_reasoning_streaming(self, previous_text, current_text, delta_text, previous_token_ids,
                                     current_token_ids, delta_token_ids):
@@ -374,4 +411,37 @@ class ErgoParserToolAdapter(ParserEngineToolAdapter):
 # As vLLM's make_adapters does, so the serving layer finds the adapters.
 ErgoParser.reasoning_parser_cls = ErgoParserReasoningAdapter
 ErgoParser.tool_parser_cls = ErgoParserToolAdapter
+
+
+class ErgoDelegatingParser(DelegatingParser):
+    """The parser the server builds for `--reasoning-parser ergo`: vLLM's DelegatingParser over the `ergo` adapters,
+    whose parse() also hands the reasoning adapter the output's token ids.
+
+    vLLM 0.26's DelegatingParser.parse gets them from the serving code and drops them (main's does too), so the
+    non-streaming pass read text alone. It couldn't tell a turn that ended from one cut by max_tokens, nor a
+    control token from text that only looks like one (#20). Upstream composes model-specific parsers in
+    ParserManager (KimiK3Parser, CohereCommandParser); 0.26 has no hook for that, so register() wraps get_parser
+    (ergo_parser_class).
+    """
+
+    def parse(self, model_output, request, enable_auto_tools=False, model_output_token_ids=()):
+        if isinstance(self._reasoning_parser, ErgoParserReasoningAdapter):
+            self._reasoning_parser.output_token_ids = list(model_output_token_ids)
+        return super().parse(model_output, request, enable_auto_tools, model_output_token_ids)
+
+
+@functools.cache
+def _ergo_delegating(reasoning_cls, tool_cls) -> type[ErgoDelegatingParser]:
+    return type("ErgoDelegatingParser", (ErgoDelegatingParser,),
+                {"reasoning_parser_cls": reasoning_cls, "tool_parser_cls": tool_cls})
+
+
+def ergo_parser_class(parser_cls):
+    """What ParserManager.get_parser returns with the plugin: the class vLLM composed, or ErgoDelegatingParser over the
+    same adapters when it is a DelegatingParser with the `ergo` reasoning adapter."""
+    if (parser_cls is None or not issubclass(parser_cls, DelegatingParser)
+            or issubclass(parser_cls, ErgoDelegatingParser)
+            or parser_cls.reasoning_parser_cls is not ErgoParserReasoningAdapter):
+        return parser_cls
+    return _ergo_delegating(parser_cls.reasoning_parser_cls, parser_cls.tool_parser_cls)
 
