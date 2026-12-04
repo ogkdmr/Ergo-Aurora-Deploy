@@ -1,7 +1,11 @@
-"""Packaging: the entry point vLLM discovers, and the hand-written checkout metadata. Stdlib only."""
+"""Packaging and registration: the entry point vLLM discovers, the hand-written checkout metadata and
+the vLLM version guard. The register() tests need vLLM; the rest are stdlib only."""
+import logging
 import tomllib
 from importlib.metadata import PathDistribution, entry_points
 from pathlib import Path
+
+import pytest
 
 import vllm_ergo_xpu
 
@@ -27,3 +31,62 @@ def test_checkout_dist_info_matches_pyproject():
     assert dist.version == vllm_ergo_xpu.__version__
     assert {(ep.group, ep.name, ep.value) for ep in dist.entry_points} == {
         (group, name, value) for group, eps in project["entry-points"].items() for name, value in eps.items()}
+
+
+@pytest.mark.parametrize("version", [
+    "0.26.1.dev0+g568afb3a1.d20260803",  # frameworks/2026.1.0
+    "0.26.0", "0.26.0rc1", "0.26.3"])
+def test_supports_vllm_0_26(version):
+    assert vllm_ergo_xpu.supports_vllm(version)
+
+
+@pytest.mark.parametrize("version", ["0.25.2", "0.27.0", "0.27.0.dev0", "1.26.0", "unknown", ""])
+def test_rejects_other_vllm(version):
+    assert not vllm_ergo_xpu.supports_vllm(version)
+
+
+@pytest.fixture
+def plugin_log(caplog):
+    """Records of the plugin's logger. It sits under vLLM's logger, which does not propagate to the root
+    logger where caplog listens, so caplog's handler is attached to it directly. Import vLLM first: its
+    logging setup resets the handlers of the loggers under "vllm"."""
+    pytest.importorskip("vllm", reason="needs vLLM (Aurora frameworks module)")
+    caplog.set_level(logging.INFO, logger=vllm_ergo_xpu.logger.name)
+    vllm_ergo_xpu.logger.addHandler(caplog.handler)
+    yield caplog
+    vllm_ergo_xpu.logger.removeHandler(caplog.handler)
+
+
+def test_register_logs_versions_and_warns_off_range(plugin_log, monkeypatch):
+    import vllm
+
+    vllm_ergo_xpu.register()
+    assert not [r for r in plugin_log.records if r.levelno >= logging.WARNING]
+    assert f"vllm-ergo-xpu {vllm_ergo_xpu.__version__}" in plugin_log.text and vllm.__version__ in plugin_log.text
+
+    plugin_log.clear()
+    monkeypatch.setattr(vllm, "__version__", "0.27.0")
+    vllm_ergo_xpu.register()  # warns, does not raise
+    (warning,) = {r.getMessage() for r in plugin_log.records if r.levelno == logging.WARNING}
+    assert "vLLM 0.27.0" in warning and vllm_ergo_xpu.SUPPORTED_VLLM in warning
+
+
+def test_register_is_idempotent():
+    """vLLM calls register() in every process, and tests call it again: a second call changes nothing."""
+    pytest.importorskip("vllm", reason="needs vLLM (Aurora frameworks module)")
+    from vllm import ModelRegistry
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+    from vllm.reasoning import ReasoningParserManager
+    from vllm.renderers.registry import RENDERER_REGISTRY
+    from vllm.tokenizers.registry import TokenizerRegistry
+    from vllm.tool_parsers import ToolParserManager
+
+    def registered():
+        return (ModelRegistry.models["ErgoForCausalLM"], MODELS_CONFIG_MAP["ErgoForCausalLM"],
+                TokenizerRegistry.tokenizers["ergo"], RENDERER_REGISTRY.renderers["ergo"],
+                ReasoningParserManager.lazy_parsers["ergo"], ToolParserManager.lazy_parsers["ergo"])
+
+    vllm_ergo_xpu.register()
+    first = registered()
+    vllm_ergo_xpu.register()
+    assert registered() == first
