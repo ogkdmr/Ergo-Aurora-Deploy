@@ -20,13 +20,10 @@ fi
 # ERGO_PYTHON: serve with that interpreter (a pip-installed plugin); the frameworks `vllm`
 # script is tied to the frameworks python and would not see a venv-installed plugin.
 if [[ -n $ERGO_PYTHON ]]; then
-  where=$($ERGO_PYTHON -c 'import vllm_ergo_xpu; print(vllm_ergo_xpu.__file__)' 2>/dev/null | tail -n1)
-  if [[ -z $where ]]; then
-    echo "FATAL: ERGO_PYTHON=$ERGO_PYTHON cannot import vllm_ergo_xpu (pip install the plugin into it)" >&2; exit 1
-  elif [[ $where == $REPO/plugin/* ]]; then
-    echo "FATAL: installed mode, but vllm_ergo_xpu resolves to the checkout ($where)" >&2; exit 1
-  fi
-  echo "Ergo plugin: $where (installed mode)" >&2
+  # Fail closed unless that python's vLLM registers the plugin installed in its own env: not a
+  # checkout, a symlink or .pth to one, or a system-site copy (see scripts/check_plugin.py).
+  $ERGO_PYTHON $REPO/scripts/check_plugin.py --installed >&2 ||
+    { echo "FATAL: ERGO_PYTHON=$ERGO_PYTHON does not serve its own installed plugin (see above)" >&2; exit 1; }
   VLLM=($ERGO_PYTHON -m vllm.entrypoints.cli.main)
 else
   VLLM=(vllm)

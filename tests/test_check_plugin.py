@@ -1,0 +1,102 @@
+"""scripts/check_plugin.py --installed: which plugin copies count as installed in the chosen env.
+Fabricated environments, stdlib only. Real installs are checked in test_installed_mode.py."""
+import importlib.util
+from importlib.metadata import PathDistribution
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location(
+    "check_plugin", Path(__file__).resolve().parents[1] / "scripts" / "check_plugin.py")
+check_plugin = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(check_plugin)
+
+ENTRY_POINTS = "[vllm.general_plugins]\nergo_xpu = vllm_ergo_xpu:register\n"
+
+
+def plugin(root: Path, record: str | None = "vllm_ergo_xpu/__init__.py,,\n") -> Path:
+    """A stub vllm_ergo_xpu package with metadata in `root`. record=None: no RECORD, like the
+    checkout's hand-written dist-info. Returns the package's __init__.py."""
+    (root / "vllm_ergo_xpu").mkdir(parents=True)
+    (root / "vllm_ergo_xpu" / "__init__.py").write_text("")
+    info = root / "vllm_ergo_xpu-0.2.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: vllm-ergo-xpu\nVersion: 0.2.0\n")
+    (info / "entry_points.txt").write_text(ENTRY_POINTS)
+    if record is not None:
+        (info / "RECORD").write_text(record)
+    return root / "vllm_ergo_xpu" / "__init__.py"
+
+
+def entry_points(root: Path) -> list:
+    return list(PathDistribution(root / "vllm_ergo_xpu-0.2.0.dist-info").entry_points)
+
+
+def problems(origin, eps, site: Path) -> list[str]:
+    return check_plugin.provenance_problems(str(origin) if origin else None, eps, {site.resolve()})
+
+
+def test_accepts_a_pip_install_in_the_env(tmp_path):
+    site = tmp_path / "env" / "site-packages"
+    assert problems(plugin(site), entry_points(site), site) == []
+
+
+def test_rejects_the_checkout_on_pythonpath(tmp_path):
+    site, checkout = tmp_path / "env" / "site-packages", tmp_path / "repo" / "plugin"
+    site.mkdir(parents=True)
+    found = problems(plugin(checkout, record=None), entry_points(checkout), site)
+    assert any(f"imports from {checkout.resolve()}" in p for p in found)
+    assert any("entry point comes from" in p for p in found)
+
+
+def test_rejects_a_pth_file_pointing_at_a_symlink_to_the_checkout(tmp_path):
+    """Copilot's reproduction: the imported path is outside the repo, but resolves into it."""
+    site, checkout = tmp_path / "env" / "site-packages", tmp_path / "repo" / "plugin"
+    site.mkdir(parents=True)
+    plugin(checkout, record=None)
+    link = tmp_path / "elsewhere"
+    link.symlink_to(checkout)
+    found = problems(link / "vllm_ergo_xpu" / "__init__.py", entry_points(link), site)
+    assert any(f"imports from {checkout.resolve() / 'vllm_ergo_xpu'}" in p for p in found)
+    assert any(f"at {checkout.resolve()}," in p for p in found)
+
+
+def test_rejects_a_symlinked_package_inside_the_env(tmp_path):
+    site, checkout = tmp_path / "env" / "site-packages", tmp_path / "repo" / "plugin"
+    plugin(site)
+    plugin(checkout, record=None)
+    (site / "vllm_ergo_xpu" / "__init__.py").unlink()
+    (site / "vllm_ergo_xpu").rmdir()
+    (site / "vllm_ergo_xpu").symlink_to(checkout / "vllm_ergo_xpu")
+    found = problems(site / "vllm_ergo_xpu" / "__init__.py", entry_points(site), site)
+    assert found == [f"vllm_ergo_xpu imports from {checkout.resolve() / 'vllm_ergo_xpu'}, outside {site.resolve()}"]
+
+
+def test_rejects_an_editable_install(tmp_path):
+    """The metadata is in the env, but the code is imported from the checkout through a .pth."""
+    site, checkout = tmp_path / "env" / "site-packages", tmp_path / "repo" / "plugin"
+    site.mkdir(parents=True)
+    info = site / "vllm_ergo_xpu-0.2.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Metadata-Version: 2.1\nName: vllm-ergo-xpu\nVersion: 0.2.0\n")
+    (info / "entry_points.txt").write_text(ENTRY_POINTS)
+    (info / "RECORD").write_text("__editable__.vllm_ergo_xpu-0.2.0.pth,,\n")
+    found = problems(plugin(checkout, record=None), entry_points(site), site)
+    assert any("imports from" in p for p in found)
+    assert any("RECORD does not list" in p for p in found)
+
+
+def test_rejects_a_copy_in_the_parent_env(tmp_path):
+    """--system-site-packages: a copy installed in the frameworks env is not this env's."""
+    site, parent = tmp_path / "venv" / "site-packages", tmp_path / "frameworks" / "site-packages"
+    site.mkdir(parents=True)
+    found = problems(plugin(parent), entry_points(parent), site)
+    assert any("imports from" in p for p in found) and any("entry point comes from" in p for p in found)
+
+
+def test_requires_exactly_one_entry_point_and_an_importable_package(tmp_path):
+    site = tmp_path / "env" / "site-packages"
+    init = plugin(site)
+    assert any("0 ergo_xpu entry points" in p for p in problems(init, [], site))
+    other = tmp_path / "other"
+    plugin(other)
+    assert any("2 ergo_xpu entry points" in p for p in problems(init, entry_points(site) + entry_points(other), site))
+    assert problems(None, entry_points(site), site) == ["vllm_ergo_xpu is not importable"]

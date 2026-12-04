@@ -6,6 +6,7 @@ probe could pass even if the selected env lacked the plugin. Needs the Aurora lo
 environment (the scripts `module load frameworks`); skipped elsewhere. The plugin-related
 variables are set explicitly in every test, never inherited from the caller."""
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -29,14 +30,33 @@ def _pythonpath_after_node_env(**env):
     return [line for line in r.stdout.splitlines() if line.startswith("PP=")][-1][3:].split(":")
 
 
+def _venv(path):
+    """A venv over the frameworks python: it sees vLLM, but has no Ergo plugin. Returns its python."""
+    r = _zsh(f"source {REPO}/scripts/env.sh >/dev/null 2>&1; rehash; "
+             f"python -m venv --system-site-packages --without-pip {path}")
+    assert r.returncode == 0, r.stderr
+    return path / "bin" / "python"
+
+
 @pytest.fixture(scope="module")
 def plugin_less_python(tmp_path_factory):
-    """A venv over the frameworks python: it sees vLLM, but has no Ergo plugin."""
-    venv = tmp_path_factory.mktemp("plugin-less") / "venv"
+    return str(_venv(tmp_path_factory.mktemp("plugin-less") / "venv"))
+
+
+@pytest.fixture(scope="module")
+def installed_python(tmp_path_factory):
+    """A venv with the plugin pip-installed, built from a copy of the source (keeps build/ out of the repo)."""
+    tmp = tmp_path_factory.mktemp("installed")
+    src = tmp / "src"
+    shutil.copytree(REPO / "plugin" / "vllm_ergo_xpu", src / "plugin" / "vllm_ergo_xpu",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    for name in ("pyproject.toml", "LICENSE"):
+        shutil.copy(REPO / name, src / name)
+    python = _venv(tmp / "venv")
     r = _zsh(f"source {REPO}/scripts/env.sh >/dev/null 2>&1; rehash; "
-             f"python -m venv --system-site-packages --without-pip {venv}")
+             f"python -m pip --python {python} install -q --no-deps --no-build-isolation {src}")
     assert r.returncode == 0, r.stderr
-    return str(venv / "bin" / "python")
+    return str(python)
 
 
 def test_installed_mode_drops_checkout_from_inherited_pythonpath():
@@ -50,9 +70,31 @@ def test_checkout_mode_still_prepends_the_plugin():
     assert pp[0] == f"{REPO}/plugin"
 
 
-def test_serve_refuses_an_env_without_the_plugin(plugin_less_python):
+def _serve(python, **env):
     # MODEL=/nonexistent keeps the test short even if the guard regressed: `vllm serve` fails fast.
-    r = _zsh(f"{REPO}/scripts/serve_ergo.sh", timeout=120, ERGO_PYTHON=plugin_less_python,
-             PYTHONPATH=f"{REPO}/plugin", MODEL="/nonexistent")
+    return _zsh(f"{REPO}/scripts/serve_ergo.sh", timeout=120, ERGO_PYTHON=python, MODEL="/nonexistent", **env)
+
+
+def test_serve_refuses_an_env_without_the_plugin(plugin_less_python):
+    r = _serve(plugin_less_python, PYTHONPATH=f"{REPO}/plugin")
     assert r.returncode != 0
-    assert "cannot import vllm_ergo_xpu" in r.stderr
+    assert "FAIL vllm_ergo_xpu is not importable" in r.stderr and "FATAL" in r.stderr
+
+
+def test_serve_refuses_a_pth_file_pointing_at_a_symlinked_checkout(tmp_path):
+    """Copilot's bypass of the first guard: the import path is outside the repo but resolves into it."""
+    python = _venv(tmp_path / "venv")
+    (tmp_path / "link").symlink_to(REPO / "plugin")
+    site = next((tmp_path / "venv" / "lib").glob("python3*/site-packages"))
+    (site / "checkout.pth").write_text(f"{tmp_path / 'link'}\n")
+    r = _serve(str(python))
+    assert r.returncode != 0
+    assert f"FAIL vllm_ergo_xpu imports from {REPO / 'plugin' / 'vllm_ergo_xpu'}," in r.stderr
+
+
+def test_check_accepts_the_plugin_installed_in_the_env(installed_python):
+    r = _zsh(f"source {REPO}/scripts/env.sh >/dev/null 2>&1; rehash; "
+             f"{installed_python} {REPO}/scripts/check_plugin.py --installed")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "OK vLLM" in r.stdout and "installed in this environment" in r.stdout
+    assert str(Path(installed_python).parents[1]) in r.stdout  # provenance line: the venv's site-packages
