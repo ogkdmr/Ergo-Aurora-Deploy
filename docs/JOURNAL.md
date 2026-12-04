@@ -185,3 +185,12 @@ plugin, kernels and serving recipe.
 - **CI** (`.github/workflows/ci.yml`): ruff 0.11.6, plus the CPU tests on CPU torch 2.13.0 and transformers 5.14.1 against the installed package, with `ERGO_TRITON=0`. Tests that need vLLM, triton, an XPU or the checkpoint skip with a reason. A local replay of both jobs in fresh venvs: lint clean, 27 passed, 6 skipped.
 - **Tests:** 30 new CPU tests: residual coefficients against float64 (including the stable branch), RoPE against a literal GPT-J rotation, ErgoConfig through AutoConfig and its layer layout, the probe checks, packaging and the version guard. Login node: 96 passed, 29 skipped (was 66 / 29).
 - **Next:** node-validate `vllm serve` from an env with the package installed and no `PYTHONPATH`. Then move Aegis's Ergo config to the installed package; ExaForge's config tests assert that `PYTHONPATH` ends in `/plugin`, so they change with it.
+
+## 2026-12-04: KV capacity measured with resident contexts (job 9159060)
+- **Setup:** `eager_cap` / `fp8_cap` variants of `scripts/pbs_serve_probe.sh`. 16 distinct 60K-token prompts, 2048 new tokens each, so all 16 stay resident.
+- **Result:** `peak_running` 16, 0 preemptions.
+  - **BF16:** peak KV usage **75.8%** → pool ≈ 1.27M tokens ≈ **21 × 60K** (≈10 × 128K) contexts per node, ≈110 KiB/token effective.
+  - **FP8:** **38.2%** → ≈ 2.51M tokens ≈ **41 × 60K** (≈20 × 128K), i.e. **1.98×** BF16.
+- **Earlier single-request numbers were slightly pessimistic** (5.4% and 3.0% per context → about 18 and 33).
+- **Speed:** 16 × (60K prefill + 2048 decode) took 911 s in BF16 and 980 s in FP8, so FP8 KV is slightly slower. A speed and quality comparison is still pending (#17, #6).
+- **For swarm sizing (ExaForge #22):** with FP8 KV, a single node keeps about 40 agents' 60K contexts resident. Re-prefilling an evicted context costs about 18 s.

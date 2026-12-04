@@ -301,9 +301,12 @@ concurrent long prefill and decode (#4).
 | Aggregate tok/s | 10.8 | 69.5 | 182 | 297 |
 | Per-request tok/s | 10.8 | 9.0 | 5.9 | 4.8 |
 
-Prefix-cache hit rate was 97% with 0 preemptions. KV cache (`scripts/kv_probe.py`, job 9158755): one 60K-token context
-takes **5.4%** of the node's pool in BF16 (about 18 such contexts per node, ~123 KiB/token effective) and **3.0%** with
-`--kv-cache-dtype fp8` (about 33 per node). FP8 KV passed every probe check; its quality beyond that is untested (#6, #17).
+Prefix-cache hit rate was 97% with 0 preemptions. **KV capacity** (`scripts/kv_probe.py`, job 9159060): 16 distinct
+60K-token contexts held resident at once (all running, 0 preemptions) use **75.8%** of the node's KV pool in BF16 and
+**38.2%** with `--kv-cache-dtype fp8`. That puts the pool at about **21** such contexts per node in BF16 (≈10 at 128K) and
+**41** with FP8 KV (≈20 at 128K). The effective cost is ≈110 KiB/token in BF16, a bit under twice the theoretical
+64 KiB (16 global layers), so the hybrid allocator frees most, but not all, sliding-window blocks (#7). FP8 KV passed
+every probe check; its quality beyond that is untested (#6, #17).
 Prefill runs at about 3.3K tokens/s, so re-prefilling an evicted 60K context costs about 18 s.
 
 **Validate a deployment unattended:**
