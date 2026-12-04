@@ -72,6 +72,7 @@ def main():
               enforce_eager=not a.graph_sizes, dtype="bfloat16", max_model_len=a.max_model_len,
               max_num_batched_tokens=2048, max_num_seqs=32,
               gpu_memory_utilization=0.95, **kw)
+    startup_s = round(time.perf_counter() - t0, 1)  # before the git and plugin-metadata lookups below
     res = {"tag": a.tag, "git": git_sha(), "host": platform.node(), "tp": a.tp, "pp": a.pp,
            "graph_sizes": a.graph_sizes,
            "versions": {"vllm_ergo_xpu": getattr(vllm_ergo_xpu, "__version__", None),  # None: before 0.2.0
@@ -79,7 +80,7 @@ def main():
            "plugin": plugin_provenance(),  # path, distribution, revision, source of the plugin code
            "env": {k: v for k, v in os.environ.items()
                    if k.startswith(("ERGO_", "VLLM_XPU_"))},
-           "startup_s": round(time.perf_counter() - t0, 1)}
+           "startup_s": startup_s}
 
     greedy = lambda n: SamplingParams(temperature=0.0, max_tokens=n, ignore_eos=True,
                                       detokenize=False)

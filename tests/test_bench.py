@@ -51,3 +51,13 @@ def test_bench_records_a_plugin_from_before_version_numbers(bench, monkeypatch):
     res = bench.run()
     assert res["versions"]["vllm_ergo_xpu"] is None and res["plugin"]["version"] is None
     assert res["decode"][0]["batch"] == 1  # and the benchmark ran
+
+
+def test_bench_startup_time_excludes_the_provenance_lookups(bench, monkeypatch):
+    """Copilot: plugin_provenance() (git, metadata scans) ran before startup_s was taken."""
+    def slow_provenance():
+        time.sleep(0.5)
+        return {}
+
+    monkeypatch.setattr(bench, "plugin_provenance", slow_provenance)
+    assert bench.run()["startup_s"] < 0.5  # the fake LLM starts at once
