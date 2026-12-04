@@ -13,6 +13,9 @@
 # -> shutdown. The job exits 1 if any probe or check fails, or if fewer endpoints come up than
 # the config's instances (EXPECT=<n> overrides that count).
 # KVCAP=1 adds a KV-capacity probe (KV_LEN, KV_CAP_LEVELS, KV_MAX_TOKENS) on the first endpoint.
+# BENCH=1 then runs the agent workload, scripts/agent_bench.py (issues #15, #16), on the first endpoint, as
+# pbs_serve_probe.sh's agent_bench variant does on one node: AGENT_LEVELS concurrent sessions (default
+# "8 16 32 64"), AGENT_BUDGET s per level (540), workload seed AGENT_SEED (1), other flags in AGENT_ARGS.
 # SWARM=1 runs ExaForge's toy swarm from this node with every endpoint as a BASE_URL, once per
 # harness in SWARM_HARNESSES (default openclaude; also claude_code, and codex pi hermes, whose
 # adapters need an EXAFORGE checkout with ExaForge PR #25: its main once that merges):
@@ -22,6 +25,7 @@
 # are counted but pass, unless SWARM_STRICT=1.
 # For multi-node instances submit with -l select=<nodes>, e.g. the 2-node Ergo layout:
 #   qsub -l select=2 -v AEGIS_CONFIG=$HOME/wt/aegis-ergo/configs/ergo_2node.yaml,KVCAP=1 ...
+#   qsub -l select=2 -v AEGIS_CONFIG=$HOME/wt/aegis-ergo/configs/ergo_2node.yaml,BENCH=1 ...
 # and for many endpoints, e.g. ExaForge's 16-node config with a swarm over all of them:
 #   qsub -q debug-scaling -l select=16 \
 #     -v "AEGIS_CONFIG=<ExaForge>/configs/aegis_configs/ergo_16.yaml,EXAFORGE=<ExaForge>,SWARM=1" ...
@@ -115,6 +119,21 @@ if [[ ${KVCAP:-0} == 1 ]]; then   # KV capacity on the first endpoint (issues #7
   echo "exit $rc $(cut -c1-260 $OUT/kv_cap.jsonl 2>/dev/null)" | tee -a $S
   grep -h -E "GPU KV cache size|Maximum concurrency" $OUT/logs/*.out $OUT/logs/*.err 2>/dev/null \
       | sed 's/^.*\] //' | sort -u | head -4 >> $S
+fi
+
+if [[ ${BENCH:-0} == 1 ]]; then   # the agent workload on the first endpoint (issues #15, #16)
+  EP=${EPS[1]}
+  levels=${${AGENT_LEVELS:-8 16 32 64}// /,}; budget=${AGENT_BUDGET:-540}
+  nlev=(${(s:,:)levels})   # an array: ${#...} of a one-element split counts its characters
+  step "agent_bench on $EP: sessions $levels, $budget s per level${AGENT_ARGS:+, $AGENT_ARGS}"
+  # agent_bench.py stops each level at its budget; this bound (plus settling and the JIT warmup) only catches a hang
+  timeout $(( ${#nlev} * (budget + 90) + 300 )) $PY $REPO/scripts/agent_bench.py http://$EP \
+      --model $SERVED --levels $levels --budget $budget --seed ${AGENT_SEED:-1} ${=AGENT_ARGS} \
+      --out $OUT/agent_bench.jsonl > $OUT/agent_bench.log 2>&1
+  rc=$?; (( rc )) && fails=$((fails + 1))
+  echo "agent_bench exit $rc" | tee -a $S
+  sed -n '/^sessions  turns/,/^$/p; /^sessions  context/,/^$/p; /^agent_bench:/p' $OUT/agent_bench.log \
+      | cut -c1-200 >> $S
 fi
 
 if [[ ${SWARM:-0} == 1 ]]; then   # agents on this node, every endpoint a BASE_URL (ExaForge #19)

@@ -408,6 +408,65 @@ failing the job; failed requests fail it.
 The verdict's limits are still the provisional ones (mean |Δlogprob| ≤ max(0.05, 2× the floor), and no more wide flips
 than 2× the floor's), until that noise is understood.
 
+### Agent workload (#15, #16)
+
+**`scripts/agent_bench.py <url>`** (stdlib) loads an endpoint as a swarm of coding agents does. Each level runs S
+sessions at once (`--levels 8,16,32,64`), one level after another. A session is a multi-turn conversation of streamed
+chat completions with tools:
+- **Turn 1** sends a coding agent's system prompt, nine tool schemas and a first user message (environment,
+  AGENTS.md, task): ~4K tokens (`--prefix-tokens`).
+- **Each turn** appends the reply, reasoning included as `/v1/messages` harnesses send it (`--history-reasoning drop`
+  for the others), and ~2K tokens of tool output ±50% (`--tool-tokens`, `--tool-spread`): a numbered file for Read,
+  matches for Grep, a pytest log for Bash. Then the session idles 2–10 s (`--gap`) while the tool runs.
+- **Prefixes.** Sessions differ from their first token and each carries its own `cache_salt`, so none shares KV with
+  another; within a session, each prompt extends the last.
+- **Sessions end** after 24 turns (`--turns`; contexts reach ~60K) or before they would pass `max_model_len`, and the
+  slot starts a new session. Given several endpoints, slot *i* sticks to endpoint *i* mod *n*.
+- **Thinking is on**, with `max_tokens` 256 + 1024 (`--max-tokens`, `--reasoning-tokens`): room for the reply after
+  the reasoning. Nothing reserves it, so turns that spend it all on reasoning are counted as starved. Sampling is
+  Ergo's `generation_config` (temperature 1.0, top_p 0.99).
+
+A level lasts `--budget` 540 s, and turns keep starting until its end, so the load stays steady. Turns that start in
+the first 60 s (`--warmup`, with staggered starts) or the last 120 s (`--grace`) are not measured; the grace gives the
+measured turns time to finish. At the budget, requests in flight are cut. A measured turn cut there is censored: its
+TTFT and its decode speed so far count, its length does not. Per level, in a table and in JSONL (`--out`):
+- turns measured, censored (cut) and failed; aggregate tok/s by the client and by the server's own counter;
+- TTFT p50/p90/p99 and the server's queue-time p90; decode tok/s p50/p10, from the stream's continuous usage stats;
+- context mean and max; **hit%**, cached prompt tokens over prompt tokens from `/metrics`
+  (`vllm:prompt_tokens_cached_total`, counted once per request; vLLM's prefix-cache lookup counters count a request
+  again at every step it waits for KV space, so their ratio stays in the JSON only); and **lost**: turns whose cached
+  tokens fell below half the session's previous prompt, i.e. its KV was evicted while it idled;
+- peak KV usage, running requests (mean, peak), waiting requests (peak) and preemptions;
+- reasoning vs reply tokens per turn, the share of turns with a tool call, and starved turns (cut at `max_tokens`
+  before any reply).
+
+Breakdowns by context length and by turn follow. vLLM's KV usage counts only running requests: an idle session's
+prefix can be evicted without moving it, so watch **hit%** and **lost**, not the usage. Queue time and cached tokens
+need the server flags `--enable-per-request-metrics` and `--enable-prompt-tokens-details`; the `agent_bench`
+variants set both. It exits 1 if a request failed or a level measured nothing.
+
+**On a node** (workload seed 1 by default, so both layouts get the same sessions):
+
+```bash
+# 1 node, TP=4 x PP=3, BF16 KV (VARIANTS=agent_bench_fp8 for FP8 KV), max_model_len 131072: ~47 of 60 min
+qsub -A <project> -v VARIANTS=agent_bench,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh
+# 2 nodes, TP=4 x PP=6, through Aegis; PYTHONPATH selects Aegis PR #8 (8-stream staging, ~5 min to healthy): ~45 min
+qsub -A <project> -l select=2 -v "AEGIS_CONFIG=$HOME/wt/aegis-stage-par2/configs/ergo_2node.yaml,PYTHONPATH=$HOME/wt/aegis-stage-par2/src,BENCH=1" scripts/pbs_aegis_validate.sh
+```
+
+The knobs are `AGENT_LEVELS` (space separated: `qsub -v` splits on commas), `AGENT_BUDGET`, `AGENT_SEED` and
+`AGENT_ARGS` (any other flag). Aegis's single-stream config (`~/wt/aegis-ergo/configs/ergo_2node.yaml`) takes ~20 min
+to launch, so pair it with `AGENT_BUDGET=420`. In 9 minutes contexts reach only ~20–40K. One node's BF16 pool holds
+~1.27M tokens; `AGENT_LEVELS="16 32",AGENT_BUDGET=1200,AGENT_ARGS="--tool-tokens 6000"` brackets that limit in one job
+(about 1.0M tokens resident at 16 sessions and 1.8M at 32, by the estimate in the journal).
+
+**Reading it.**
+- **#16, per-token latency of PP=6:** compare the 2-node row with the 1-node row at the same S.
+- **#16, equal node count:** compare the 2-node row at S with the 1-node row at S/2, since two 1-node endpoints at S/2
+  sessions each are independent under sticky routing.
+- **ExaForge #22:** the knee is the S at which **lost** and the TTFT tail climb, then preemptions. The admission limit
+  per endpoint is the largest S below it; at S above `max_num_seqs` (64), waiting requests show the batch cap instead.
+- **Status:** written and tested on CPU; the node runs are pending.
 ### NaN hunt (#20)
 
 Job 9159870 got HTTP 400 `Out of range float values are not JSON compliant: nan` for two of 24 greedy requests with

@@ -419,6 +419,38 @@ def test_job_fails_when_a_quality_comparison_has_nothing_to_compare(job, tmp_pat
     assert "verdict: NO DATA" in r.summary and "FAIL [quality_fp8] quality compare quality_compare.txt (exit 1)" in r.summary
 
 
+AGENT_QUICK = {"AGENT_LEVELS": "1 2", "AGENT_BUDGET": "3",   # spaces: qsub -v cannot pass commas
+               "AGENT_ARGS": "--warmup 0 --grace 1 --gap 0-0.05 --turns 2 --settle 1 --metrics-interval 0.2"}
+
+
+def test_agent_bench_serves_bf16_then_fp8_kv_and_runs_the_sessions(job):
+    """VARIANTS="agent_bench agent_bench_fp8", with the real agent_bench.py against the fake Ergo: each server
+    starts at 131072 tokens with the per-request details on, FP8 adds --kv-cache-dtype fp8, and every level's row
+    reaches the summary."""
+    job.fake_ergo()
+    r = job.run(VARIANTS="agent_bench agent_bench_fp8", **AGENT_QUICK)
+    assert r.returncode == 0, r.summary
+    details = "--enable-prompt-tokens-details --enable-per-request-metrics"
+    assert job.starts.read_text().splitlines() == [f"args=[{details}] len=131072 triton=unset nan=unset",
+                                                   f"args=[--kv-cache-dtype fp8 {details}] len=131072 triton=unset nan=unset"]
+    out = job.repo / "logs" / "serve" / "1"
+    for v in ("agent_bench", "agent_bench_fp8"):
+        rows = [json.loads(line) for line in (out / v / "agent_bench.jsonl").read_text().splitlines()]
+        assert rows[0]["kind"] == "meta" and rows[0]["seed"] == 1 and rows[0]["levels"] == [1, 2]
+        assert [x["level"] for x in rows if x["kind"] == "level"] == [1, 2]
+        assert all(x["status"] == "ok" for x in rows if x["kind"] == "turn")
+    s = r.summary
+    assert s.count("agent_bench (sessions 1,2, 3 s per level, --warmup 0") == 2
+    assert s.count("sessions  turns  cut") == 2 and s.count("sessions  context") == 2
+    assert s.count("agent_bench: 2/2 levels") == 2 and "JOB DONE" in s and "FAIL" not in s
+
+
+def test_job_fails_when_the_agent_bench_fails(job):
+    job.fake_ergo()
+    job.script(job.repo / "scripts" / "agent_bench.py", "import sys\nprint('agent_bench: 0/1 levels')\nsys.exit(1)\n")
+    r = job.run(VARIANTS="agent_bench", **AGENT_QUICK)
+    assert r.returncode == 1, r.summary
+    assert "FAIL [agent_bench] agent_bench (exit 1)" in r.summary and "agent_bench: 0/1 levels" in r.summary
 NANHUNT = {"NANHUNT_PASSES": "c4x1,c1x1", "NANHUNT_MAX_TOKENS": "8"}
 
 
