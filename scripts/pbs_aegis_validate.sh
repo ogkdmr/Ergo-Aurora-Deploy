@@ -146,28 +146,29 @@ for i in range(int(sys.argv[2])):
         --bundle $BUNDLE --items $OUT/swarm_items.jsonl --endpoints $OUT/endpoints.txt \
         --model $SERVED --harness $h $bin -k $K --out $OUT/swarm_$h > $OUT/swarm_$h.log 2>&1
     rc=$?
-    ok=$(cat $OUT/swarm_$h/results.jsonl 2>/dev/null | wc -l)
-    bad=$(cat $OUT/swarm_$h/quarantine.jsonl 2>/dev/null | wc -l)
-    # A quarantined task is "invalid" when the agent ran but its answer failed the task's
-    # check (a model error); anything else (failed, timeout) is the harness or the endpoint.
-    inv=$(grep -c '"status": "invalid"' $OUT/swarm_$h/quarantine.jsonl 2>/dev/null)
-    inv=${inv:-0}
-    # Endpoints that served a task: the scheduler skips an endpoint that fails its preflight,
-    # and could favour some, so the run must show every endpoint at work.
-    used=$($PY -c '
+    # Tally the outcomes: answered tasks, quarantined ones, and of those the wrong answers,
+    # i.e. "invalid" because the task's check failed the answer. ExaForge's runner also marks
+    # "the harness returned no answer" and a crashing check invalid; those count as failed.
+    # Endpoints that served a task are counted too: the scheduler skips an endpoint that fails
+    # its preflight, and could favour some, so the run must show every endpoint at work.
+    read ok bad inv used <<< "$($PY -c '
 import json, sys
-want = {l.strip() for l in open(sys.argv[1]) if l.strip()}
-seen = set()
-for f in sys.argv[2:]:
+def records(path):
     try:
-        seen |= {json.loads(l).get("endpoint", "").split("//")[-1] for l in open(f) if l.strip()}
+        return [json.loads(line) for line in open(path) if line.strip()]
     except FileNotFoundError:
-        pass
-print(len(seen & want))
-' $OUT/endpoints.txt $OUT/swarm_$h/results.jsonl $OUT/swarm_$h/quarantine.jsonl 2>/dev/null)
+        return []
+want = {line.strip() for line in open(sys.argv[1]) if line.strip()}
+done, quarantined = records(sys.argv[2]), records(sys.argv[3])
+not_answers = ("the harness returned no answer", "validate_result raised")
+wrong = [r for r in quarantined if r.get("status") == "invalid"
+         and not (r.get("reason") or "").startswith(not_answers)]
+used = {(r.get("endpoint") or "").split("//")[-1] for r in done + quarantined} & want
+print(len(done), len(quarantined), len(wrong), len(used))
+' $OUT/endpoints.txt $OUT/swarm_$h/results.jsonl $OUT/swarm_$h/quarantine.jsonl 2>/dev/null)"
     strict=0; [[ ${SWARM_STRICT:-0} == 1 ]] && strict=1
     verdict=PASS   # every task answered, wrong answers aside (all correct with SWARM_STRICT=1)
-    if (( rc != 0 || ok + inv < NITEMS || (strict && ok < NITEMS) )) ||
+    if (( rc != 0 || ${ok:-0} + ${inv:-0} < NITEMS || (strict && ${ok:-0} < NITEMS) )) ||
        (( NITEMS >= NEP && ${used:-0} < NEP )); then
       verdict=FAIL; fails=$((fails + 1))   # 0 results fail too
     fi
