@@ -172,6 +172,18 @@ def test_checks_stop_for_the_rest_of_the_pass_after_the_first_failure(log, monke
     assert not c.check(1, "attn.wo", {"out": torch.tensor([[NAN]])})
 
 
+def test_a_report_says_the_rest_of_its_pass_goes_unchecked_in_every_row(log):
+    """Copilot (PR #25): a NaN in one request's rows stops the checks for the whole pass, so another request's later,
+    independent fault in it, logits included, is never checked. The report says so."""
+    c = checker()
+    c.begin_pass()
+    assert not c.check(3, "attn.core", {"o": torch.tensor([[1.0], [NAN]])})
+    assert c.check(9, "logits", {"logits": torch.tensor([[NAN], [1.0]])})   # row 0's own fault: not checked
+    assert [m for m in errors(log) if "checks stop" in m] == [
+        "ERGO_NAN #1 checks stop here for the rest of forward pass 1 in every row, as at each repeat or tallied "
+        "failure: a later fault in the pass's other rows (another request's, logits included) is not seen"]
+
+
 def test_a_failed_report_is_logged_not_raised(log, monkeypatch):
     c = checker()
     c.begin_pass()

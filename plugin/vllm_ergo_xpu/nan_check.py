@@ -8,11 +8,12 @@ On, every stage boundary of every layer is checked with torch.isfinite. Each che
 eagerly (no decode graphs). The first non-finite site of a forward pass is logged at ERROR, once per (layer, site):
 the ranks, the shape, the count, the first rows and the tokens they belong to; at MoE sites also those tokens'
 routes and remap's bookkeeping. Then the site's inputs are checked, so the report says whether the values first go
-non-finite there or came in from upstream. Checks stop for the rest of that pass: everything downstream is
-non-finite as well. A later failure at a reported (layer, site) is one WARNING line, up to MAX_REPEATS per kind; past
-that, failures are tallied: a WARNING line with their count, forward passes and time range, at most every TALLY_S
-seconds, so a client can still tell which of its requests ran while one happened. Every line starts with
-`ERGO_NAN`, for grep.
+non-finite there or came in from upstream. Every non-finite failure stops the checks for the rest of its pass, in
+every row: everything downstream is non-finite as well, but a later, independent fault in another request's rows then
+goes unseen, as the report says. A later failure at a reported (layer, site) is one WARNING line, up to MAX_REPEATS
+per kind; past that, failures are tallied: a WARNING line with their count, forward passes and time range, at most
+every TALLY_S seconds, so a client can still tell which of its requests ran while one happened. Every line starts
+with `ERGO_NAN`, for grep.
 
 Only rows a kernel writes are checked. vllm_xpu_kernels' remap_hidden_states (csrc/moe/remap_hidden_states.cpp, and
 the `_use_ref` path of XpuFusedMoe) writes rows [0, total) of the permuted buffer, total = sum(rows_per_expert),
@@ -426,6 +427,9 @@ class Checker:
         else:
             lines.append(f"NaN first appears at {site}: " + ("its inputs are finite" if ins else "no inputs checked")
                          + (f" ({note})" if note else ""))
+        lines.append(f"checks stop here for the rest of forward pass {self.passes} in every row, as at each repeat or "
+                     "tallied failure: a later fault in the pass's other rows (another request's, logits included) "
+                     "is not seen")
         if extra is not None:   # state as the failing step left it: before any rerun
             lines += extra()
         if replay is not None:
