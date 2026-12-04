@@ -247,3 +247,32 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
   - vLLM reports `GPU KV cache size: 8,898,607 tokens` and `Maximum concurrency for 131,072 tokens per request: 67.89x`.
   - The 16 × (60K prefill + 2048 decode) work took 956 s, about the same as 1 node (911 s).
 - **Conclusion for long-horizon agents:** 2-node endpoints are far better per node than 1-node ones, beyond the ≈3× estimate in #16. Decode speed per sequence at 2 nodes still needs a measurement, the agent benchmark (#15).
+
+## 2026-12-04: needle and numerical-agreement probes (#7, #17, #6; branch `quality-probes`)
+- **Why:** FP8 KV doubles capacity (job 9159060), but nothing has checked that it keeps long-context retrieval or the model's numbers. #7 also still wants needles at 32K/128K and the 16K prefill row.
+- **`scripts/needle_probe.py`** (stdlib): a grid of prompt lengths × needle depths, one streamed chat request at a time, thinking off.
+  - Each request hides "the secret code for <random name> is <6-digit code>" in its own filler and asks for it at the end. The answer is read from `content`; the row passes when the code is the only 6-digit number in it.
+  - The filler is fitted to the target with the server's `/tokenize`, which renders messages through the same `online_renderer.preprocess_chat` as chat completions. It takes 4–5 calls and lands within 10 tokens of the target (login node, real tokenizer: 13.1 tokens per sentence, 126–130-token frame).
+  - Lengths over `max_model_len` (from `/v1/models`) are skipped with a note. Rows record TTFT, the first streamed chunk, which vLLM sends only after the first token.
+- **`scripts/quality_probe.py`** (stdlib), the #6 method: `run` decodes 24 fixed prompts (`scripts/data/quality_prompts.jsonl`) greedily and saves token ids, logprobs and the top-5 alternatives. `compare` reports the first divergence, agreement, exact matches, |Δlogprob| on the shared prefix, each flip's swing, and a verdict.
+  - The prompt set covers code, math, prose and tool calls (including a tool result to continue from). Its four long prompts, of 2.5K–7.8K tokens, are snapshots of this repo's README, journal and probe scripts, plus a seeded synthetic CSV.
+- **Design choices:**
+  - *Route:* chat completions with `logprobs`, `top_logprobs`, `return_token_ids` and `return_tokens_as_token_ids`, all in vLLM 0.26. `/v1/completions` on the rendered prompt would need the ids from `/tokenize` first, because Ergo's CONTROL framing never comes out of text. The chat route returns the prompt ids, so `compare` can check that both runs saw the same prompt, and its logprobs cover every output token before the parsers touch the text.
+  - *`cache_salt` per request:* vLLM hashes it into the first block, so no request reads another's KV. A TTFT is then a full prefill, and a rerun on the same server is a real rerun. That rerun is the noise floor, which the verdict needs because greedy decoding here is not reproducible (2026-12-03).
+  - *The swing of a flip is A's gap plus B's gap,* not the smaller of the two: A at a near-tie (0.3) while B prefers the other token by 2.0 is a 2.3-nat move. This is the same kind of delta as |Δlogprob|, over two tokens. A token outside a run's top-k gives a lower bound.
+  - *`bench.py` is an offline `LLM()`:* it loads the model itself and cannot share the node with a server, so a 16K row from it would cost a third model load. The `prefill` step measures TTFT at bench.py's 2K/8K/16K through the endpoint instead.
+- **`pbs_serve_probe.sh`:**
+  - Variants `quality_bf16`, `quality_fp8` and `quality_torch` (`ERGO_TRITON=0`); `quality` is the first two. Each serves at `ERGO_MAX_MODEL_LEN` 131072 by default.
+  - Steps: `prefill`, `quality` (twice on the baseline, for the noise floor), then `needle`. Quality runs before the needle grid, so a 128K request that kills the server cannot cost the comparison.
+  - The server's per-variant env goes through `env $VENV`, so the 131072 default and the torch switch do not leak into later variants.
+- **Tests:** 54 new.
+  - 27 needle-probe tests: grid parsing, depth placement, distinct filler, grading, the fit, skips, TTFT and exit codes, against a fake streaming vLLM.
+  - 20 quality-probe tests: divergence, agreement, Δlogprob, swing, verdicts, `run`/`compare` against a fake with deterministic logprobs.
+  - 3 prompt-set tests, one with the real renderer.
+  - 4 job tests: `VARIANTS=quality` end to end with the real probes against a fake Ergo, setting isolation, failures.
+- **Budget for `VARIANTS=quality,AGENTS=0`:** BF16 start 7–10 min (411–451 s in jobs 9159060 and 9159394), FP8 start 2–3 min warm (120–141 s), pytest ~1 min. Per server: prefill rows <1 min, a quality run ~4–5 min (BF16 twice), the needle grid ~3–5 min (three 128K prefills of an estimated 40–90 s each). That is 35–45 min, ~50 at worst.
+- **Next:**
+  - Run it on a debug node.
+  - Set the verdict limits from the measured noise floor; the defaults, 0.05 nats mean |Δlogprob| and a 0.5-nat swing, are guesses.
+  - Run `quality_torch` with `QUALITY_BASE` pointing at that job's BF16 run.
+  - Put the results in the README and in #7, #17 and #6.
