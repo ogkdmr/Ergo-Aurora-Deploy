@@ -221,20 +221,27 @@ touching them. At registration the plugin logs `vllm-ergo-xpu <version> register
 when vLLM is outside `SUPPORTED_VLLM` (`==0.26.*`), because it uses internal vLLM APIs.
 
 **Into an env.** The frameworks module is read-only, so install into an env built on it, or into the env a launcher
-stages:
+stages. `--no-build-isolation` builds with that env's own setuptools, which must be version 77 or newer (the frameworks
+module has 79). Without the flag, pip downloads a suitable one, which needs network access.
 
 ```bash
-source scripts/env.sh                                    # zsh: module load frameworks
-python -m venv --system-site-packages ~/venvs/ergo       # sees the module's vLLM, torch, triton
-~/venvs/ergo/bin/python -m pip install --no-deps --no-build-isolation .
-~/venvs/ergo/bin/python -c "import vllm, vllm_ergo_xpu as p; print(p.__version__, p.supports_vllm(vllm.__version__))"
+source scripts/env.sh                                          # zsh: module load frameworks
+python -m venv --system-site-packages ~/.venvs/ergo-plugin     # sees the module's vLLM, torch, triton
+~/.venvs/ergo-plugin/bin/python -m pip install --no-deps --no-build-isolation .
+~/.venvs/ergo-plugin/bin/python scripts/check_plugin.py --installed   # preflight: OK, or what is wrong
 ```
 
-`--no-build-isolation` builds with the env's own setuptools, so no network is needed. Start vLLM with the env's python,
-`~/venvs/ergo/bin/python -m vllm.entrypoints.cli.main serve ...`, and it picks up Ergo with no `PYTHONPATH`. The `vllm`
-command on `PATH` is the module's script, pinned to the module's python, so it never sees the venv. Run pip without
-`PYTHONPATH=plugin`: with it, pip mistakes the checkout for the installed copy and does not remove the old version. A
-build leaves `build/` and `plugin/vllm_ergo_xpu.egg-info/` behind (gitignored, safe to delete).
+`scripts/check_plugin.py` runs vLLM's own plugin loader. It fails unless Ergo's model, tokenizer, renderer and parsers
+get registered on a supported vLLM. `--installed` also requires the plugin and its entry point to come from that env's
+own site-packages, not from a checkout, a symlink or `.pth` file pointing at one, or a copy in the module's env.
+
+Serve with that env's python: `ERGO_PYTHON=~/.venvs/ergo-plugin/bin/python scripts/serve_ergo.sh` runs
+`<python> -m vllm.entrypoints.cli.main serve`, keeps this checkout off `PYTHONPATH`, and refuses to start if the
+preflight fails. `scripts/node.sh` also runs `ERGO_PYTHON`. `pbs_serve_probe.sh`'s `installed` variant serves from
+`ERGO_VENV`, which defaults to `~/.venvs/ergo-plugin`. Plain `vllm` on `PATH` is the module's script, pinned to the
+module's python, so it never sees the venv. Run pip without `PYTHONPATH=plugin`: with it, pip mistakes the checkout for
+the installed copy and does not remove the old version. A build leaves `build/` and `plugin/vllm_ergo_xpu.egg-info/`
+behind (gitignored, safe to delete).
 
 **From a checkout.** `scripts/node_env.sh`, which `scripts/node.sh` and `scripts/serve_ergo.sh` source, puts `plugin/`
 on `PYTHONPATH`; no install is needed. vLLM discovers plugins by entry point, not by import path, so
@@ -252,8 +259,9 @@ first and vLLM sees a single `ergo_xpu` entry point, so `register()` runs once p
 
 With `frameworks_module`, where Aegis stages no env and its instances run the module's `vllm`, keep `PYTHONPATH`,
 preferably on a fixed snapshot instead of a live checkout: `pip install --no-deps --no-build-isolation --target <dir> .`
-writes the package and its metadata to `<dir>`. In either case, the `python -c` check above, run with the instance's
-python, makes a preflight. ExaForge launches Ergo through Aegis configs, so it follows whichever the config uses.
+writes the package and its metadata to `<dir>`. In either case, run `scripts/check_plugin.py` with the instance's python
+as a preflight, adding `--installed` for a staged env. ExaForge launches Ergo through Aegis configs, so it follows
+whichever the config uses.
 
 ## Serving agents (`vllm serve`)
 
@@ -262,7 +270,8 @@ of a coding agent:
 
 ```bash
 scripts/serve_ergo.sh            # on a compute node: TP=4 x PP=3, served model name "ergo", port 8000
-#   env: PORT, ERGO_MAX_MODEL_LEN (65536), ERGO_MAX_NUM_SEQS (64), ERGO_GRAPHS=1 (see the warning below);
+#   env: PORT, ERGO_MAX_MODEL_LEN (65536), ERGO_MAX_NUM_SEQS (64), ERGO_GRAPHS=1 (see the warning below),
+#   ERGO_PYTHON (serve a pip-installed plugin, see Install the plugin);
 #   extra args go to `vllm serve`, e.g. --kv-cache-dtype fp8
 # from other nodes: http://<host>.hsn.cm.aurora.alcf.anl.gov:8000 (set no_proxy for *.hsn.cm.aurora.alcf.anl.gov)
 ```
@@ -300,7 +309,9 @@ Prefill runs at about 3.3K tokens/s, so re-prefilling an evicted 60K context cos
 **Validate a deployment unattended:**
 `qsub -A <project> -v VARIANTS="eager fp8kv",TESTS=1,AGENTS=1,ERGO_MAX_MODEL_LEN=131072 scripts/pbs_serve_probe.sh`
 runs pytest on GPU, then for each server variant the API probe, ExaForge's smoke test, the headless agents (first
-variant only), the load test and the KV probe. Results go to `logs/serve/<jobid>/`, with `summary.txt` first.
+variant only), the load test and the KV probe. Results go to `logs/serve/<jobid>/`, with `summary.txt` first. The job
+exits 1 if the tests, a server, the API probe or the smoke test failed; the variant `installed` serves a pip-installed
+plugin from `ERGO_VENV`.
 
 ## Gotchas
 
