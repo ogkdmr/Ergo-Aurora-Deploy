@@ -6,10 +6,17 @@ usage: kv_probe.py http://HOST:PORT [--model ergo] [--len 60000] [--levels 1,4,8
 
 For each level k, sends k concurrent /v1/completions requests, each with a distinct
 ~LEN-token prompt (no shared prefix, like independent agents). It polls /metrics every
-0.5 s and reports the peak `vllm:kv_cache_usage_perc`, the preemptions during the level,
-the actual prompt tokens (from usage) and the wall time. Peak usage divided by the total
-resident tokens gives the effective KV cost per token, which shows whether the
-sliding-window layers' out-of-window blocks are freed. Stdlib only.
+0.5 s and reports the peak `vllm:kv_cache_usage_perc`, the peak number of running
+requests, the preemptions during the level, the actual prompt tokens (from usage) and
+the wall time.
+
+Capacity is only measured when all k contexts are resident at once. Prefill is
+serialized (chunked, max_num_batched_tokens), so early requests must still be decoding
+when the last one finishes prefilling: give --max-tokens > (k-1) * prefill_time *
+decode_rate. Rows where peak_running < k are flagged `all_resident: false`, and their
+usage is not a capacity measurement (job 9158755 made this mistake with --max-tokens 32).
+Otherwise, peak usage divided by the resident tokens gives the effective KV cost per
+token. Stdlib only.
 """
 import argparse, json, re, threading, time, urllib.request
 
@@ -64,17 +71,20 @@ def main():
         t0 = time.time()
         [t.start() for t in th]
         peak = 0.0
+        peak_running = 0.0
         while any(t.is_alive() for t in th):
             m = metrics(base)
             peak = max(peak, m["kv"])
+            peak_running = max(peak_running, m["running"])
             time.sleep(0.5)
         after = metrics(base)
         toks = [r[1] for r in res]
         row = {"concurrency": k, "prompt_tokens_mean": round(sum(toks) / k),
                "resident_tokens": sum(toks), "peak_kv_usage": round(peak, 4),
+               "peak_running": peak_running, "all_resident": peak_running >= k,
                "preemptions": after["preempt"] - before["preempt"],
                "errors": [r[2] for r in res if r[2]], "wall_s": round(time.time() - t0, 1)}
-        if peak > 0:
+        if peak > 0 and peak_running >= k:
             row["pool_tokens_equiv_at_100pct"] = round(sum(toks) / peak)
         rows.append(row)
         print(json.dumps(row), flush=True)
