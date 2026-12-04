@@ -1,0 +1,143 @@
+#!/bin/zsh
+#PBS -l select=1:ncpus=64
+#PBS -l walltime=1:00:00
+#PBS -l filesystems=home:flare
+#PBS -q debug
+#PBS -N ergo_serve
+#PBS -j oe
+# End-to-end serving check for agent harnesses (issues #2, #3, #7, #15, #17).
+# Submit from the repo root:
+#   qsub -A <project> -v VARIANTS="eager graphs graphs_fp8kv",TESTS=1,AGENTS=1 scripts/pbs_serve_probe.sh
+# Per variant: `vllm serve` (scripts/serve_ergo.sh) -> per-protocol probe (scripts/probe_api.py)
+# -> ExaForge tool-call smoke -> [headless agents, first variant only, AGENTS=1] -> ExaForge
+# shared-prefix load test (BENCH_LEVELS) -> long-context KV probe (scripts/kv_probe.py,
+# KV_LEN x KV_LEVELS) -> /metrics snapshot. A variant whose server dies is skipped.
+# Variants: eager | fp8kv (--kv-cache-dtype fp8) | graphs (XPU decode graphs) |
+#   graphs_long (graphs + one ~22K-token request: the long-context hang repro) | graphs_fp8kv.
+# Results: logs/serve/<jobid>/<variant>/ (summary.txt at the top level first).
+REPO=${PBS_O_WORKDIR:-${0:A:h:h}}
+cd $REPO
+OUT=$REPO/logs/serve/${PBS_JOBID%%.*}
+mkdir -p $OUT
+S=$OUT/summary.txt
+EXAFORGE=${EXAFORGE:-$HOME/postdoc/ExaForge}
+export no_proxy=localhost,127.0.0.1,.hsn.cm.aurora.alcf.anl.gov NO_PROXY=localhost,127.0.0.1,.hsn.cm.aurora.alcf.anl.gov
+source scripts/env.sh; rehash   # frameworks python for the probes
+step() { echo "### $1 $(date +%T)" | tee -a $S; }
+
+step "node facts"
+{ hostname; date; echo; df -h /tmp /dev/shm; echo; mount | grep -E ' on /tmp | on /dev/shm '; echo;
+  free -g; echo; numactl -H 2>/dev/null | head -12; echo; nproc; } > $OUT/node_facts.txt 2>&1
+grep -E "^/|tmpfs|Mem:" $OUT/node_facts.txt | head -6 >> $S
+
+if [[ ${TESTS:-1} == 1 ]]; then
+  step "pytest"
+  scripts/node.sh $OUT/tests.log -m pytest -q -rs tests
+  tail -2 $OUT/tests.log | head -1 >> $S
+fi
+
+
+has_step() { [[ " ${STEPS} " == *" $1 "* ]]; }
+
+run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, EXTRA and STEPS
+  local v=$1 V=$OUT/$1; mkdir -p $V
+  step "[$v] vllm serve (ERGO_GRAPHS=$ERGO_GRAPHS ${EXTRA[*]})"
+  PORT=8000 setsid scripts/serve_ergo.sh $EXTRA > $V/serve.log 2>&1 &
+  SPID=$!   # session and process-group leader: stop_server kills the whole group
+  local t0=$SECONDS
+  until curl -sf localhost:8000/health >/dev/null 2>&1; do
+    sleep 10
+    kill -0 $SPID 2>/dev/null || { echo "[$v] SERVER DIED (see $v/serve.log)" | tee -a $S; stop_server; return 1; }
+    (( SECONDS - t0 > 1800 )) && { echo "[$v] HEALTH TIMEOUT" | tee -a $S; stop_server; return 1; }
+  done
+  echo "[$v] healthy after $((SECONDS - t0)) s" | tee -a $S
+  grep -h -E "GPU KV cache size|Maximum concurrency|CUDAGraph memory" $V/serve.log | sed 's/^.*\] //' | sort -u | head -4 >> $S
+
+  if has_step probe; then
+  step "[$v] probe_api (chat / responses / messages)"
+  python3 scripts/probe_api.py http://localhost:8000 --out $V/probe_api.json > $V/probe_api.log 2>&1
+  grep -E "^(PASS|FAIL)" $V/probe_api.log | cut -c1-150 >> $S
+  step "[$v] ExaForge vllm_probe smoke"
+  python3 $EXAFORGE/scripts/vllm_probe.py smoke http://localhost:8000 ergo > $V/exaforge_smoke.log 2>&1
+  echo "exit $?" >> $S
+  fi
+
+  if [[ ${AGENTS:-1} == 1 && $v == $VARIANTS[1] ]]; then run_agents $V; fi   # first variant only
+
+  if has_step bench; then
+  step "[$v] ExaForge vllm_probe bench (shared-prefix, 3000-token prompts, levels ${BENCH_LEVELS:-1,8,32,64})"
+  python3 $EXAFORGE/scripts/vllm_probe.py bench http://localhost:8000 ergo --levels ${BENCH_LEVELS:-1,8,32,64} \
+      --max-tokens 256 --prompt-tokens 3000 > $V/exaforge_bench.log 2>&1
+  grep -o '{"concurrency".*' $V/exaforge_bench.log | cut -c1-140 >> $S
+  fi
+
+  if has_step kvlong; then   # minimal long-context repro: one ~22K-token request
+    step "[$v] kv_probe single long request (22000 tokens)"
+    timeout 900 python3 scripts/kv_probe.py http://localhost:8000 --len 22000 --levels 1 \
+        --out $V/kv_long.jsonl > $V/kv_long.log 2>&1
+    echo "exit $? $(cat $V/kv_long.jsonl 2>/dev/null | cut -c1-200)" >> $S
+  fi
+  if has_step kv; then
+  step "[$v] kv_probe (${KV_LEN:-60000}-token contexts x ${KV_LEVELS:-1,16})"
+  python3 scripts/kv_probe.py http://localhost:8000 --len ${KV_LEN:-60000} --levels ${KV_LEVELS:-1,16} \
+      --out $V/kv_probe.jsonl > $V/kv_probe.log 2>&1
+  cat $V/kv_probe.jsonl 2>/dev/null | cut -c1-200 >> $S
+  fi
+
+  curl -s localhost:8000/metrics > $V/metrics.txt
+  grep -E "^vllm:(prefix_cache_(hits|queries)_total|num_preemptions_total)" $V/metrics.txt >> $S
+  stop_server
+}
+
+stop_server() {  # bounded: SIGTERM the server's process group, SIGKILL after 60 s
+  kill -TERM -- -$SPID 2>/dev/null
+  local i; for i in {1..30}; do kill -0 -- -$SPID 2>/dev/null || break; sleep 2; done
+  if kill -0 -- -$SPID 2>/dev/null; then
+    echo "server group $SPID ignored SIGTERM for 60 s; SIGKILL" | tee -a $S
+    kill -KILL -- -$SPID 2>/dev/null; sleep 5
+  fi
+  pkill -KILL -u $USER -f 'vllm serve|vllm.entrypoints|VLLM::' 2>/dev/null   # stragglers outside the group
+  sleep 20   # let oneCCL/Level Zero release the devices
+}
+
+run_agents() {  # $1 = variant dir
+  local V=$1
+  PROMPT="Use the Bash tool to run: python3 -c 'print(17*23)'. Then reply with only the number it printed."
+  export PATH=$HOME/.nvm/versions/node/v24.14.1/bin:$PATH
+  mkdir -p /tmp/ergo_agent /tmp/ergo_cc_home
+  if command -v openclaude >/dev/null; then
+    step "agent: OpenClaude (chat completions)"
+    ( cd /tmp/ergo_agent && echo "$PROMPT" | timeout 300 env CLAUDE_CODE_USE_OPENAI=1 \
+        OPENAI_BASE_URL=http://localhost:8000/v1 OPENAI_API_KEY=x OPENAI_MODEL=ergo \
+        openclaude -p --bare --output-format json --no-session-persistence \
+        --permission-mode bypassPermissions --tools Bash ) > $V/agent_openclaude.json 2> $V/agent_openclaude.err
+    echo "exit $? $(head -c 300 $V/agent_openclaude.json)" >> $S
+  fi
+  local CC=$(readlink -f $HOME/.local/bin/claude 2>/dev/null)
+  if [[ -x $CC ]]; then
+    step "agent: Claude Code (anthropic messages)"
+    ( cd /tmp/ergo_agent && timeout 300 env HOME=/tmp/ergo_cc_home \
+        ANTHROPIC_BASE_URL=http://localhost:8000 ANTHROPIC_API_KEY=x ANTHROPIC_MODEL=ergo \
+        ANTHROPIC_DEFAULT_HAIKU_MODEL=ergo ANTHROPIC_DEFAULT_SONNET_MODEL=ergo \
+        ANTHROPIC_DEFAULT_OPUS_MODEL=ergo ANTHROPIC_SMALL_FAST_MODEL=ergo \
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_TELEMETRY=1 DISABLE_AUTOUPDATER=1 \
+        $CC -p "$PROMPT" --output-format json --allowedTools Bash --dangerously-skip-permissions \
+    ) > $V/agent_claude_code.json 2> $V/agent_claude_code.err
+    echo "exit $? $(head -c 300 $V/agent_claude_code.json)" >> $S
+  fi
+}
+
+VARIANTS=(${=VARIANTS:-eager})
+for v in $VARIANTS; do
+  case $v in
+    eager)        ERGO_GRAPHS=0; EXTRA=(); STEPS="probe kv";;
+    fp8kv)        ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;
+    graphs)       ERGO_GRAPHS=1; EXTRA=(); STEPS="probe bench kv";;
+    graphs_long)  ERGO_GRAPHS=1; EXTRA=(); STEPS="probe kvlong";;   # long-context hang repro
+    graphs_fp8kv) ERGO_GRAPHS=1; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;
+    *) echo "unknown variant $v" | tee -a $S; continue;;
+  esac
+  export ERGO_GRAPHS
+  run_variant $v
+done
+step "JOB DONE"
