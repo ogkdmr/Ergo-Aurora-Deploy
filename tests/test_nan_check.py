@@ -325,6 +325,60 @@ def test_out_of_range_non_local_wrong_segment_and_miscounted_rows_are_caught():
     assert errs(validate_remap(bad_ids, emap, rpe, u2p))["bad_ids"] == 1
 
 
+def test_counts_past_the_route_capacity_are_reported_not_raised():
+    """Copilot (PR #25): one route, rows_per_expert [3] and row 2 passed `u < total` but indexed past the 2-slot hits
+    buffer, and the IndexError killed the worker. Rows and totals are bounded by the T*K rows that exist."""
+    one = torch.tensor([[0]], dtype=torch.int32)
+    s = validate_remap(one, torch.tensor([0], dtype=torch.int32), torch.tensor([3], dtype=torch.int32),
+                       torch.tensor([[2]], dtype=torch.int32))
+    assert (s["routes"], s["local"], s["total"], s["sum"]) == (1, 1, 1, 3)   # total: the rows that can exist
+    assert errs(s) == {"bad_counts": 1, "count_mismatch": 1, "out_of_range": 1, "unhit": 1}
+
+
+def test_negative_counts_are_reported():
+    ids, emap, x = routes_ids(), expert_map(), torch.randn(T, H)
+    _, rpe, u2p = ref_remap(x, ids, emap)
+    rpe[1] = -2
+    s = validate_remap(ids, emap, rpe, u2p)
+    assert s["bad_counts"] == 1 and s["count_mismatch"] == 1 and s["total"] == max(int(rpe.sum()), 0)
+
+
+def test_a_map_entry_past_rows_per_expert_is_reported_not_raised():
+    """An expert map naming local expert NL+3 of NL indexed the per-expert counts out of bounds, and raised."""
+    ids, emap, x = routes_ids(), expert_map(), torch.randn(T, H)
+    _, rpe, u2p = ref_remap(x, ids, emap)
+    emap[5] = NL + 3
+    s = validate_remap(ids, emap, rpe, u2p)
+    assert s["bad_ids"] == int((ids == 5).sum()) >= 1
+
+
+def test_check_remap_reports_a_failed_validation_instead_of_raising(log, monkeypatch):
+    def boom(*a):
+        raise RuntimeError("device-side assert")
+
+    monkeypatch.setattr(nan_check, "validate_remap", boom)
+    ids, emap, x = routes_ids(), expert_map(), torch.randn(T, H)
+    remapped, rpe, u2p = ref_remap(x, ids, emap)
+    routes = Routes(ids, torch.rand(T, K), emap, rpe, u2p)
+    c = checker()
+    c.begin_pass()
+    assert c.check_remap(4, routes, x, remapped) == 0 == routes.total   # nothing is trusted: no permuted checks
+    (line,) = [m for m in errors(log) if "remap validation failed" in m]
+    assert "layer=4 site=moe.remap pp=1 tp=2" in line and "RuntimeError: device-side assert" in line
+
+
+def test_check_remap_reports_counts_past_the_capacity(log):
+    one = torch.tensor([[0]], dtype=torch.int32)
+    routes = Routes(one, torch.ones(1, 1), torch.tensor([0], dtype=torch.int32), torch.tensor([3], dtype=torch.int32),
+                    torch.tensor([[2]], dtype=torch.int32))
+    c = checker()
+    c.begin_pass()
+    assert c.check_remap(4, routes, torch.ones(1, H), torch.ones(1, H)) == 1
+    text = "\n".join(errors(log))
+    assert "remap bookkeeping invalid" in text and "sum(rows_per_expert) 3 for 1 rows" in text
+    assert "'bad_counts': 1" in text and "route (token 0, k 0): expert 0, local expert 0, row 2" in text
+
+
 def test_check_remap_reports_a_duplicate_row_with_its_routes(log):
     ids, emap, x = routes_ids(), expert_map(), torch.randn(T, H)
     remapped, rpe, u2p = ref_remap(x, ids, emap)

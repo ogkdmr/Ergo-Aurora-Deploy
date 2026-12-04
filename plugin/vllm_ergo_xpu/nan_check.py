@@ -38,8 +38,8 @@ DUMP_DIR = (os.environ.get("ERGO_NAN_DUMP") or None) if ENABLED else None
 SHOW = 8            # rows, tokens and routes listed per report
 MAX_REPEATS = 200   # one-line repeat warnings per process and kind
 # validate_remap's error counts; all zero for a correct remap.
-REMAP_ERRORS = ("bad_ids", "count_mismatch", "nonlocal_not_minus1", "out_of_range", "duplicates", "unhit",
-                "wrong_segment")
+REMAP_ERRORS = ("bad_ids", "bad_counts", "count_mismatch", "nonlocal_not_minus1", "out_of_range", "duplicates",
+                "unhit", "wrong_segment")
 
 
 @dataclass
@@ -118,7 +118,8 @@ def kv_cache_report(attn) -> list[str]:
 
 # ---- remap's contract --------------------------------------------------------------------------------------------
 def _remap_masks(topk_ids, expert_map, rows_per_expert, unperm_to_perm):
-    """Device tensors for validate_remap and its report; no host sync."""
+    """Device tensors for validate_remap and its report; no host sync. Each index is bounded before it is used: the
+    counts and rows under test may be garbage, and they must be reported, not crash the worker."""
     dev = topk_ids.device
     ids = topk_ids.long()
     rpe = rows_per_expert.long()
@@ -129,36 +130,43 @@ def _remap_masks(topk_ids, expert_map, rows_per_expert, unperm_to_perm):
         n_glob = expert_map.numel()
         bad_ids = (ids < 0) | (ids >= n_glob)
         local_e = torch.where(bad_ids, -1, expert_map.long()[ids.clamp(0, n_glob - 1)])
+        bad_ids |= (local_e < -1) | (local_e >= rpe.numel())   # a map entry past rows_per_expert
+        local_e = torch.where(bad_ids, -1, local_e)
     local = local_e >= 0
     e = local_e.clamp(min=0)
     expected = torch.zeros(rpe.numel(), dtype=torch.long, device=dev).scatter_add_(0, e.flatten(), local.flatten().long())
-    total = rpe.sum()
     u = unperm_to_perm.long()
+    cap = u.numel()   # T*K: the permuted rows that exist
+    raw = rpe.sum()
+    total = raw.clamp(0, cap)   # the rows remap can have written
+    bad_counts = (rpe < 0).sum() + (raw > cap).long()
     in_range = (u >= 0) & (u < total)
-    n_in = u.numel()
-    hits = torch.zeros(n_in + 1, dtype=torch.long, device=dev).scatter_add_(   # slot n_in collects the uncounted
-        0, torch.where(local & in_range, u, n_in).flatten(), torch.ones(n_in, dtype=torch.long, device=dev))[:n_in]
-    written = torch.arange(n_in, device=dev) < total
+    hits = torch.zeros(cap + 1, dtype=torch.long, device=dev).scatter_add_(   # slot cap collects the uncounted
+        0, torch.where(local & in_range, u, cap).flatten(), torch.ones(cap, dtype=torch.long, device=dev))[:cap]
+    written = torch.arange(cap, device=dev) < total
     start = rpe.cumsum(0) - rpe
     lo = start[e]
     wrong = local & in_range & ((u < lo) | (u >= lo + rpe[e]))
     return dict(ids=ids, rpe=rpe, bad_ids=bad_ids, local_e=local_e, local=local, expected=expected, total=total,
-                u=u, in_range=in_range, hits=hits, written=written, start=start, wrong=wrong)
+                raw=raw, bad_counts=bad_counts, u=u, in_range=in_range, hits=hits, written=written, start=start,
+                wrong=wrong)
 
 
 def validate_remap(topk_ids, expert_map, rows_per_expert, unperm_to_perm) -> dict:
     """remap_hidden_states' bookkeeping against its contract (module docstring), as host ints with one sync:
-    `routes`, `local` (routes to this rank's experts), `total` (sum(rows_per_expert)), and the counts in
-    REMAP_ERRORS: ids outside the expert map, experts whose row count is wrong, non-local routes not mapped to -1,
-    local routes mapped outside [0, total), extra routes on an already-used row, rows in [0, total) that no route
-    maps to, and local routes mapped outside their expert's segment."""
+    `routes` (T*K, the permuted rows that exist), `local` (routes to this rank's experts), `sum` (of rows_per_expert)
+    and `total` (that sum bounded by the rows that exist: the rows remap can have written), and the counts in
+    REMAP_ERRORS: ids outside the expert map (or mapped past rows_per_expert), rows_per_expert entries below 0 (plus
+    one if they add up past the rows that exist), experts whose row count is wrong, non-local routes not mapped to
+    -1, local routes mapped outside [0, total), extra routes on an already-used row, rows in [0, total) that no
+    route maps to, and local routes mapped outside their expert's segment."""
     m = _remap_masks(topk_ids, expert_map, rows_per_expert, unperm_to_perm)
     local, written, hits, u = m["local"], m["written"], m["hits"], m["u"]
     values = torch.stack([
-        local.sum(), m["total"], m["bad_ids"].sum(), (m["rpe"] != m["expected"]).sum(),
+        local.sum(), m["total"], m["raw"], m["bad_ids"].sum(), m["bad_counts"], (m["rpe"] != m["expected"]).sum(),
         (~local & ~m["bad_ids"] & (u != -1)).sum(), (local & ~m["in_range"]).sum(),
         ((hits - 1).clamp(min=0) * written).sum(), ((hits == 0) & written).sum(), m["wrong"].sum()]).tolist()
-    return {"routes": topk_ids.numel(), **dict(zip(("local", "total") + REMAP_ERRORS, values))}
+    return {"routes": topk_ids.numel(), **dict(zip(("local", "total", "sum") + REMAP_ERRORS, values))}
 
 
 def remap_mismatches(routes: Routes, hidden_states: torch.Tensor, remapped: torch.Tensor) -> tuple[int, list[int]]:
@@ -231,10 +239,20 @@ class Checker:
 
     def check_remap(self, layer, routes: Routes, hidden_states, remapped) -> int:
         """moe.remap: remap's bookkeeping (validate_remap), each local route's row against its token's hidden state,
-        and the rows it wrote. Returns the number of rows written, also set as routes.total."""
+        and the rows it wrote. Returns the number of rows written, also set as routes.total: 0 if the validation
+        itself failed (then nothing about this layer's permuted rows is trusted, and they are not checked)."""
         if self.skip:
             return remapped.shape[0]
-        stats = validate_remap(routes.topk_ids, routes.expert_map, routes.rows_per_expert, routes.unperm_to_perm)
+        try:
+            stats = validate_remap(routes.topk_ids, routes.expert_map, routes.rows_per_expert, routes.unperm_to_perm)
+        except Exception as e:   # the validator must never take the worker down: report it instead
+            routes.total = 0
+            n = self._first(layer, "moe.remap", "validator", f"{type(e).__name__}: {e}")
+            if n is not None:
+                self._emit(n, [f"remap validation failed in forward pass {self.passes}: "
+                               f"{self._where(layer, 'moe.remap')}: {type(e).__name__}: {e}; this layer's permuted "
+                               "rows are not checked"])
+            return 0
         routes.total = stats["total"]
         errors = {k: stats[k] for k in REMAP_ERRORS if stats[k]}
         try:
@@ -438,7 +456,8 @@ class Checker:
         m = _remap_masks(routes.topk_ids, routes.expert_map, routes.rows_per_expert, routes.unperm_to_perm)
         k = routes.topk_ids.shape[1]
         lines = [f"remap bookkeeping invalid in {self._pass_line()}: {self._where(layer, 'moe.remap')}: "
-                 f"{stats['routes']} routes, {stats['local']} local, sum(rows_per_expert) {stats['total']}; {errors}"]
+                 f"{stats['routes']} routes, {stats['local']} local, sum(rows_per_expert) {stats['sum']} for "
+                 f"{stats['routes']} rows; {errors}"]
         bad = m["bad_ids"] | (~m["local"] & (m["u"] != -1)) | (m["local"] & ~m["in_range"]) | m["wrong"]
         dup_rows = ((m["hits"] > 1) & m["written"]).nonzero().flatten()
         if dup_rows.numel():
