@@ -276,3 +276,25 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
   - Set the verdict limits from the measured noise floor; the defaults, 0.05 nats mean |Δlogprob| and a 0.5-nat swing, are guesses.
   - Run `quality_torch` with `QUALITY_BASE` pointing at that job's BF16 run.
   - Put the results in the README and in #7, #17 and #6.
+
+## 2026-12-04: first quality run: needles to 128K, BF16 vs FP8 KV, and NaN logprobs (job 9159870)
+- **The run:** `VARIANTS=quality,AGENTS=0`, 38m48s. Two fresh servers, BF16 KV then FP8 KV, each at `ERGO_MAX_MODEL_LEN=131072`. Each was healthy after 511 s and 440 s respectively. The CPU tests on the node: 228 passed.
+- **Needles: 9/9 on both servers** (8K, 32K and 128K × depths 0.1, 0.5 and 0.9), with 0 prefix-cache hits and 0 preemptions.
+- **Prefill TTFT on BF16:**
+
+  | Tokens | TTFT |
+  |---|---|
+  | 2K | 1.55 s |
+  | 8K | 3.23 s |
+  | 16K | 5.24 s |
+  | 32K | 9.5 s |
+  | 128K | 38.4 s |
+
+  That's flat at ~3.3K tok/s from 16K up. FP8 KV is 1–11% slower; at 128K it takes 42.8 s.
+- **Quality, FP8 vs BF16:** mean |Δlogprob| 0.0173 against a BF16 noise floor of 0.0135; exact 6/22 against the floor's 9/22. **CONSISTENT.**
+- **The noise floor itself is high:** BF16 vs its own rerun gave only 9/22 exact, with 8 wide flips. That's either MoE routing amplifying reduction-order noise, or the corruption below. See #6.
+- **NaN logprobs:**
+  - The first BF16 quality run had 2/24 prompts (`code_rust`, `code_shell`) fail with HTTP 400 `Out of range float values are not JSON compliant: nan`.
+  - The rerun on the same server passed both, and the FP8 server had none.
+  - Not deterministic, so it is being hunted with opt-in finite checks (branch `nan-hunt`). The job's exit 1 comes from those two errors.
+- **Issue comments:** #7, #17 and #6.
