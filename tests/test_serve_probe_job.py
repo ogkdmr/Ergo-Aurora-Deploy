@@ -424,6 +424,17 @@ def test_nanhunt_triton_turns_triton_on_whatever_the_submitting_shell_set(job):
     assert job.starts.read_text().splitlines() == ["args=[] len=131072 triton=1 nan=1"]
 
 
+def test_job_fails_when_the_nan_reports_fail(job):
+    """Copilot (PR #25): only the request probe's exit counted, so a job whose `nan_probe.py reports` crashed passed,
+    with a traceback for its summary. That step's failure fails the job."""
+    job.fake_ergo()
+    job.script(job.repo / "scripts" / "nan_probe.py",
+               "import sys\nif sys.argv[1] == 'reports':\n    raise RuntimeError('a broken parser')\n")
+    r = job.run(VARIANTS="nanhunt_triton", **NANHUNT)
+    assert r.returncode == 1, r.summary
+    assert "FAIL [nanhunt_triton] nan_probe.py reports (exit 1, see nanhunt_triton/nanhunt.txt)" in r.summary
+
+
 def test_nanhunt_probe_time_fits_the_job_budget(job):
     """The first of two servers gets half of what the budget leaves after the second one's start; the last gets the
     rest, both capped at NANHUNT_DEADLINE."""

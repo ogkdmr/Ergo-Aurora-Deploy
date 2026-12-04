@@ -230,7 +230,9 @@ nanhunt_steps() {  # $1 = variant, $2 = its dir. The NaN probe right after start
   grep -E "^(pass |nan failures|nan probe)" $V/nan.log | cut -c1-240 >> $S
   grep -h "ERGO_NAN" $V/serve.log > $V/ergo_nan.log
   python3 scripts/nan_probe.py reports $V/serve.log --requests $V/nan.jsonl > $V/nanhunt.txt 2>&1
+  local reports_rc=$?
   head -n 20 $V/nanhunt.txt | cut -c1-400 >> $S
+  (( reports_rc )) && fail "[$v] nan_probe.py reports (exit $reports_rc, see $v/nanhunt.txt)"
   after_step $v "nan probe" $rc
 }
 
