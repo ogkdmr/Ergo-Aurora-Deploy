@@ -10,6 +10,9 @@
 #   qsub -A <project> [-v AEGIS_ENV=<env>,AEGIS_CONFIG=<yaml>,EXAFORGE=<repo>,SERVED=<name>] scripts/pbs_aegis_validate.sh
 # Steps: `aegis launch` in this allocation -> on EVERY endpoint, ExaForge `vllm_probe.py smoke`
 # (plus, for Ergo, scripts/probe_api.py and `--expect-reasoning`) -> shutdown.
+# KVCAP=1 adds a KV-capacity probe (KV_LEN, KV_CAP_LEVELS, KV_MAX_TOKENS) on the first endpoint.
+# For multi-node instances submit with -l select=<nodes>, e.g. the 2-node Ergo layout:
+#   qsub -l select=2 -v AEGIS_CONFIG=$HOME/wt/aegis-ergo/configs/ergo_2node.yaml,KVCAP=1 ...
 # SERVED is the served model name (default ergo). For another model, e.g. the gpt-oss
 # regression: -v AEGIS_CONFIG=$HOME/wt/aegis-ergo/configs/gpt_oss_module.yaml,SERVED=openai/gpt-oss-120b
 # Results: logs/aegis/<jobid>/ (summary.txt first).
@@ -59,6 +62,17 @@ while read -r EP; do
   echo "exit $?" >> $S; tail -6 $OUT/exaforge_smoke_$tag.log >> $S
 done < $OUT/endpoints.txt
 echo "probe failures: $fails" | tee -a $S
+
+if [[ ${KVCAP:-0} == 1 ]]; then   # KV capacity on the first endpoint (issues #7, #16, #17)
+  EP=$(head -1 $OUT/endpoints.txt)
+  step "kv_probe capacity ${KV_LEN:-60000} tokens x ${KV_CAP_LEVELS:-16} on $EP"
+  timeout 1500 $PY $REPO/scripts/kv_probe.py http://$EP --len ${KV_LEN:-60000} \
+      --levels ${KV_CAP_LEVELS:-16} --max-tokens ${KV_MAX_TOKENS:-2048} \
+      --out $OUT/kv_cap.jsonl > $OUT/kv_cap.log 2>&1
+  echo "exit $? $(cut -c1-260 $OUT/kv_cap.jsonl 2>/dev/null)" | tee -a $S
+  grep -h -E "GPU KV cache size|Maximum concurrency" $OUT/logs/*.out $OUT/logs/*.err 2>/dev/null \
+      | sed 's/^.*\] //' | sort -u | head -4 >> $S
+fi
 
 step "shutdown"
 $AEGIS_ENV/bin/aegis shutdown --endpoints-file $OUT/endpoints.txt > $OUT/aegis_shutdown.log 2>&1
