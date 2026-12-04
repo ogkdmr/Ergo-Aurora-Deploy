@@ -25,3 +25,11 @@ packages = ["vllm_ergo_xpu"]
 
 [tool.setuptools.dynamic]
 version = {attr = "vllm_ergo_xpu.__version__"}
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+# ruff's default rules (pyflakes, pycodestyle errors) minus three house-style choices:
+# one-line stdlib imports in scripts, short local lambdas, math-style names (I = intermediate size).
+ignore = ["E401", "E731", "E741"]
