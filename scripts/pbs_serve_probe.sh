@@ -18,15 +18,21 @@
 #   eager_cap / fp8_cap (KV capacity: KV_CAP_LEVELS contexts held resident, KV_MAX_TOKENS each) |
 #   installed (serve with a pip-installed plugin from ERGO_VENV, default ~/.venvs/ergo-plugin).
 # Results: logs/serve/<jobid>/<variant>/ (summary.txt at the top level first).
+# Exit status: 1 if the tests, a variant's server, its API probe or the ExaForge smoke failed, or a
+# variant is unknown (all listed at the end of summary.txt); the bench, KV probe and agent steps only
+# record their exit codes. PORT (8000) is the server's port.
 REPO=${PBS_O_WORKDIR:-${0:A:h:h}}
 cd $REPO
 OUT=$REPO/logs/serve/${PBS_JOBID%%.*}
 mkdir -p $OUT
 S=$OUT/summary.txt
+PORT=${PORT:-8000}
 EXAFORGE=${EXAFORGE:-$HOME/postdoc/ExaForge}
 export no_proxy=localhost,127.0.0.1,.hsn.cm.aurora.alcf.anl.gov NO_PROXY=localhost,127.0.0.1,.hsn.cm.aurora.alcf.anl.gov
 source scripts/env.sh; rehash   # frameworks python for the probes
 step() { echo "### $1 $(date +%T)" | tee -a $S; }
+FAILED=()   # failed checks, over all variants
+fail() { echo "FAIL $1" | tee -a $S; FAILED+=("$1"); }
 
 step "node facts"
 { hostname; date; echo; df -h /tmp /dev/shm; echo; mount | grep -E ' on /tmp | on /dev/shm '; echo;
@@ -37,6 +43,7 @@ if [[ ${TESTS:-1} == 1 ]]; then
   step "pytest"
   scripts/node.sh $OUT/tests.log -m pytest -q -rs tests
   tail -2 $OUT/tests.log | head -1 >> $S
+  grep -q '^### EXIT 0$' $OUT/tests.log || fail "pytest (see tests.log)"
 fi
 
 
@@ -45,50 +52,54 @@ has_step() { [[ " ${STEPS} " == *" $1 "* ]]; }
 run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, EXTRA and STEPS
   local v=$1 V=$OUT/$1; mkdir -p $V
   step "[$v] vllm serve (ERGO_GRAPHS=$ERGO_GRAPHS ${EXTRA[*]})"
-  PORT=8000 setsid scripts/serve_ergo.sh $EXTRA > $V/serve.log 2>&1 &
+  PORT=$PORT setsid scripts/serve_ergo.sh $EXTRA > $V/serve.log 2>&1 &
   SPID=$!   # session and process-group leader: stop_server kills the whole group
   local t0=$SECONDS
-  until curl -sf localhost:8000/health >/dev/null 2>&1; do
+  until curl -sf localhost:$PORT/health >/dev/null 2>&1; do
     sleep 10
-    kill -0 $SPID 2>/dev/null || { echo "[$v] SERVER DIED (see $v/serve.log)" | tee -a $S; stop_server; return 1; }
-    (( SECONDS - t0 > 1800 )) && { echo "[$v] HEALTH TIMEOUT" | tee -a $S; stop_server; return 1; }
+    kill -0 $SPID 2>/dev/null || { fail "[$v] SERVER DIED (see $v/serve.log)"; stop_server; return 1; }
+    (( SECONDS - t0 > 1800 )) && { fail "[$v] HEALTH TIMEOUT"; stop_server; return 1; }
   done
   echo "[$v] healthy after $((SECONDS - t0)) s" | tee -a $S
   grep -h -E "GPU KV cache size|Maximum concurrency|CUDAGraph memory" $V/serve.log | sed 's/^.*\] //' | sort -u | head -4 >> $S
 
   if has_step probe; then
   step "[$v] probe_api (chat / responses / messages)"
-  python3 scripts/probe_api.py http://localhost:8000 --out $V/probe_api.json > $V/probe_api.log 2>&1
+  python3 scripts/probe_api.py http://localhost:$PORT --out $V/probe_api.json > $V/probe_api.log 2>&1
+  local rc=$?
   grep -E "^(PASS|FAIL)" $V/probe_api.log | cut -c1-150 >> $S
+  (( rc )) && fail "[$v] probe_api (exit $rc)"
   step "[$v] ExaForge vllm_probe smoke"
-  python3 $EXAFORGE/scripts/vllm_probe.py smoke http://localhost:8000 ergo > $V/exaforge_smoke.log 2>&1
-  echo "exit $?" >> $S
+  python3 $EXAFORGE/scripts/vllm_probe.py smoke http://localhost:$PORT ergo > $V/exaforge_smoke.log 2>&1
+  rc=$?
+  echo "exit $rc" >> $S
+  (( rc )) && fail "[$v] ExaForge smoke (exit $rc)"
   fi
 
   if [[ ${AGENTS:-1} == 1 && $v == $VARIANTS[1] ]]; then run_agents $V; fi   # first variant only
 
   if has_step bench; then
   step "[$v] ExaForge vllm_probe bench (shared-prefix, 3000-token prompts, levels ${BENCH_LEVELS:-1,8,32,64})"
-  python3 $EXAFORGE/scripts/vllm_probe.py bench http://localhost:8000 ergo --levels ${BENCH_LEVELS:-1,8,32,64} \
+  python3 $EXAFORGE/scripts/vllm_probe.py bench http://localhost:$PORT ergo --levels ${BENCH_LEVELS:-1,8,32,64} \
       --max-tokens 256 --prompt-tokens 3000 > $V/exaforge_bench.log 2>&1
   grep -o '{"concurrency".*' $V/exaforge_bench.log | cut -c1-140 >> $S
   fi
 
   if has_step kvlong; then   # minimal long-context repro: one ~22K-token request
     step "[$v] kv_probe single long request (22000 tokens)"
-    timeout 900 python3 scripts/kv_probe.py http://localhost:8000 --len 22000 --levels 1 \
+    timeout 900 python3 scripts/kv_probe.py http://localhost:$PORT --len 22000 --levels 1 \
         --out $V/kv_long.jsonl > $V/kv_long.log 2>&1
     echo "exit $? $(cat $V/kv_long.jsonl 2>/dev/null | cut -c1-200)" >> $S
   fi
   if has_step kvconc; then   # graph-hang repro: concurrent long prefill + decode
     step "[$v] kv_probe concurrent 22000-token requests x 2,4 (512 new tokens each)"
-    timeout 900 python3 scripts/kv_probe.py http://localhost:8000 --len 22000 --levels 2,4 \
+    timeout 900 python3 scripts/kv_probe.py http://localhost:$PORT --len 22000 --levels 2,4 \
         --max-tokens 512 --out $V/kv_conc.jsonl > $V/kv_conc.log 2>&1
     echo "exit $? $(cat $V/kv_conc.jsonl 2>/dev/null | cut -c1-200)" >> $S
   fi
   if has_step kvcap; then   # capacity: all KV_LEVELS contexts resident at once
     step "[$v] kv_probe capacity (${KV_LEN:-60000} tokens x ${KV_CAP_LEVELS:-16}, ${KV_MAX_TOKENS:-2048} new tokens)"
-    timeout 1500 python3 scripts/kv_probe.py http://localhost:8000 --len ${KV_LEN:-60000} \
+    timeout 1500 python3 scripts/kv_probe.py http://localhost:$PORT --len ${KV_LEN:-60000} \
         --levels ${KV_CAP_LEVELS:-16} --max-tokens ${KV_MAX_TOKENS:-2048} \
         --out $V/kv_cap.jsonl > $V/kv_cap.log 2>&1
     echo "exit $? $(cat $V/kv_cap.jsonl 2>/dev/null | cut -c1-260)" >> $S
@@ -96,12 +107,12 @@ run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, EXTRA and STEPS
   if has_step agents; then run_agents $V; fi
   if has_step kv; then
   step "[$v] kv_probe (${KV_LEN:-60000}-token contexts x ${KV_LEVELS:-1,16})"
-  python3 scripts/kv_probe.py http://localhost:8000 --len ${KV_LEN:-60000} --levels ${KV_LEVELS:-1,16} \
+  python3 scripts/kv_probe.py http://localhost:$PORT --len ${KV_LEN:-60000} --levels ${KV_LEVELS:-1,16} \
       --out $V/kv_probe.jsonl > $V/kv_probe.log 2>&1
   cat $V/kv_probe.jsonl 2>/dev/null | cut -c1-200 >> $S
   fi
 
-  curl -s localhost:8000/metrics > $V/metrics.txt
+  curl -s localhost:$PORT/metrics > $V/metrics.txt
   grep -E "^vllm:(prefix_cache_(hits|queries)_total|num_preemptions_total)" $V/metrics.txt >> $S
   stop_server
 }
@@ -125,7 +136,7 @@ run_agents() {  # $1 = variant dir
   if command -v openclaude >/dev/null; then
     step "agent: OpenClaude (chat completions)"
     ( cd /tmp/ergo_agent && echo "$PROMPT" | timeout 300 env CLAUDE_CODE_USE_OPENAI=1 \
-        OPENAI_BASE_URL=http://localhost:8000/v1 OPENAI_API_KEY=x OPENAI_MODEL=ergo \
+        OPENAI_BASE_URL=http://localhost:$PORT/v1 OPENAI_API_KEY=x OPENAI_MODEL=ergo \
         openclaude -p --bare --output-format json --no-session-persistence \
         --permission-mode bypassPermissions --tools Bash ) > $V/agent_openclaude.json 2> $V/agent_openclaude.err
     echo "exit $? $(head -c 300 $V/agent_openclaude.json)" >> $S
@@ -134,7 +145,7 @@ run_agents() {  # $1 = variant dir
   if [[ -x $CC ]]; then
     step "agent: Claude Code (anthropic messages)"
     ( cd /tmp/ergo_agent && timeout 300 env HOME=/tmp/ergo_cc_home \
-        ANTHROPIC_BASE_URL=http://localhost:8000 ANTHROPIC_API_KEY=x ANTHROPIC_MODEL=ergo \
+        ANTHROPIC_BASE_URL=http://localhost:$PORT ANTHROPIC_API_KEY=x ANTHROPIC_MODEL=ergo \
         ANTHROPIC_DEFAULT_HAIKU_MODEL=ergo ANTHROPIC_DEFAULT_SONNET_MODEL=ergo \
         ANTHROPIC_DEFAULT_OPUS_MODEL=ergo ANTHROPIC_SMALL_FAST_MODEL=ergo \
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_TELEMETRY=1 DISABLE_AUTOUPDATER=1 \
@@ -159,9 +170,13 @@ for v in $VARIANTS; do
     installed)    ERGO_GRAPHS=0; EXTRA=(); STEPS="probe"   # pip-installed plugin, no PYTHONPATH
                   export ERGO_PYTHON=${ERGO_VENV:-$HOME/.venvs/ergo-plugin}/bin/python;;
     graphs_fp8kv) ERGO_GRAPHS=1; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;
-    *) echo "unknown variant $v" | tee -a $S; continue;;
+    *) fail "unknown variant $v"; continue;;
   esac
   export ERGO_GRAPHS
   run_variant $v
 done
+if (( ${#FAILED} )); then
+  step "JOB FAILED: ${(j:; :)FAILED}"
+  exit 1
+fi
 step "JOB DONE"
