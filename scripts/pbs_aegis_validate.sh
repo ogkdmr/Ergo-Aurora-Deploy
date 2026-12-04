@@ -32,14 +32,16 @@ step() { echo "### $1 $(date +%T)" | tee -a $S; }
 # failed on a missing mpiexec), so load the same environment the instances use.
 source $REPO/scripts/env.sh; rehash
 
-step "aegis launch ($AEGIS_CONFIG)"
+step "aegis launch ($AEGIS_CONFIG) on $(sort -u $PBS_NODEFILE 2>/dev/null | wc -l) node(s)"
 t0=$SECONDS
 $AEGIS_ENV/bin/aegis launch --config $AEGIS_CONFIG --endpoints-file $OUT/endpoints.txt -v \
     > $OUT/aegis_launch.log 2>&1
 rc=$?
 echo "aegis launch exit=$rc after $((SECONDS - t0)) s" | tee -a $S
-grep -h -E "Staging plan|tmpfs|RAM|Preflight|Staging|Linking|healthy|ready|Error|error" $OUT/aegis_launch.log \
-    | cut -c1-200 | head -30 >> $S
+# Staging, preflight and readiness; the per-endpoint "not ready" polling is left in the log.
+grep -h -E "Staging plan|tmpfs|RAM|Preflight|Staging|Transferred|complete|Linking|healthy|Error|error" \
+    $OUT/aegis_launch.log | grep -v "not ready" | cut -c1-200 | head -80 >> $S
+grep -h "^\[wait\]" $OUT/aegis_launch.log | tail -1 >> $S
 if [[ $rc != 0 || ! -s $OUT/endpoints.txt ]]; then
   echo "no healthy endpoint; see aegis_launch.log and the run dir logs" | tee -a $S
   exit 1
