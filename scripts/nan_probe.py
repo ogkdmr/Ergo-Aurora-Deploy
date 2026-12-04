@@ -16,9 +16,10 @@ first; the ones left are counted as skipped.
 
 reports: the ERGO_NAN lines that a server with ERGO_NAN_CHECK=1 logged (plugin/vllm_ergo_xpu/nan_check.py): how many
 workers had the checks on, each report's worker, layer and site with its verdict (where the NaN first appears) and
-replay line, and the sites that failed again. With --requests (run's JSONL), each NaN response is matched with the
-reports logged while it ran: a NaN response with none was not seen by the checks, so it came after the logits (the
-sampler, the logprobs) or from a place they do not cover.
+replay line, and the sites that failed again; repeats and tallies are counted per kind. With --requests (run's
+JSONL), each NaN response is matched with the non-finite reports, repeats and tally ranges logged while it ran. A NaN
+response with none was not seen by the checks, so it came after the logits (the sampler, the logprobs) or from a
+place they do not cover; once a worker caps its repeat lines, an unmatched response after that is inconclusive.
 
 Exit status. run: 1 if a request failed for another reason (an HTTP error, a timeout, a response without logprobs):
 the server broke. NaN failures are findings, as DRIFT verdicts are for quality_probe.py. reports: 1 if the log is
@@ -115,14 +116,18 @@ def summarize(results):
 LINE = re.compile(r"^(?:\((?P<who>[^)]*?)(?: pid=(?P<pid>\d+))?\) )?(?P<level>[A-Z]+) (?P<ts>\d\d-\d\d \d\d:\d\d:\d\d)"
                   r"(?:\.\d+)? .*?ERGO_NAN (?:#(?P<n>\d+) )?(?P<msg>.*)$")
 WHERE = re.compile(r"layer=(?P<layer>\S+) site=(?P<site>\S+) pp=(?P<pp>\d+) tp=(?P<tp>\d+)")
+TALLY = re.compile(r"tally (?P<kind>[\w-]+): (?P<n>\d+) more events in forward passes \d+\.\.\d+ at "
+                   r"(?P<t0>\d+(?:\.\d+)?)\.\.(?P<t1>\d+(?:\.\d+)?)")
+CAPPED = ("repeats are tallied)", "repeats are logged)")   # the cap's marker; the second as logged before PR #25
 KINDS = (("first non-finite value", "non-finite"), ("nondeterministic kernel output", "nondeterministic"),
          ("remap bookkeeping invalid", "remap"), ("remapped rows differ", "remap"), ("invalid topk_ids", "routes"))
 
 
 def parse_log(path, year):
-    """(workers with the checks on, reports in log order, repeats). A report: dict(kind, who, n, ts, layer, site, pp,
-    tp, lines); the who/n pair groups a report's lines (report ids count per worker process)."""
-    on, reports, repeats, by_key = 0, [], [], {}
+    """(workers with the checks on, reports in log order, repeats, tallies, capped). A report: dict(kind, who, n, ts,
+    layer, site, pp, tp, lines); the who/n pair groups a report's lines (report ids count per worker process). A
+    tally: dict(kind, who, n, t0, t1). capped: (worker, kind) -> when its repeat lines stopped."""
+    on, reports, repeats, tallies, capped, by_key = 0, [], [], [], {}, {}
     for raw in Path(path).read_text(errors="replace").splitlines():
         m = LINE.match(raw)
         if not m:
@@ -132,10 +137,18 @@ def parse_log(path, year):
             on += 1
             continue
         key = (m["who"] or "", m["pid"] or "", m["n"])
+        t = TALLY.match(msg)
+        if t:
+            tallies.append({"kind": t["kind"], "who": key[0], "n": int(t["n"]), "t0": float(t["t0"]),
+                            "t1": float(t["t1"])})
+            capped[key[0], t["kind"]] = min(capped.get((key[0], t["kind"]), ts), float(t["t0"]))
+            continue
         if msg.startswith("repeat "):
             w = WHERE.search(msg)
-            repeats.append({"ts": ts, **(w.groupdict() if w else {}), "who": key[0], "line": msg,
-                            "kind": msg[len("repeat "):].split(":", 1)[0]})
+            kind = msg[len("repeat "):].split(":", 1)[0]
+            repeats.append({"ts": ts, **(w.groupdict() if w else {}), "who": key[0], "line": msg, "kind": kind})
+            if msg.endswith(CAPPED):
+                capped[key[0], kind] = min(capped.get((key[0], kind), ts), ts)
             continue
         if key in by_key:
             by_key[key]["lines"].append(msg)
@@ -147,7 +160,7 @@ def parse_log(path, year):
         by_key[key] = r = {"kind": kind, "who": key[0], "n": key[2], "ts": ts, "lines": [msg],
                            **(w.groupdict() if w else {"layer": "?", "site": "?", "pp": "?", "tp": "?"})}
         reports.append(r)
-    return on, reports, repeats
+    return on, reports, repeats, tallies, capped
 
 
 def cmd_reports(a):
@@ -157,11 +170,13 @@ def cmd_reports(a):
     rows = qp.load_jsonl(a.requests) if a.requests and Path(a.requests).is_file() else []
     meta = next((r["meta"] for r in rows if "meta" in r), {})
     year = int(meta.get("started", time.strftime("%Y"))[:4])
-    on, reports, repeats = parse_log(a.log, year)
+    on, reports, repeats, tallies, capped = parse_log(a.log, year)
     count = {k: sum(r["kind"] == k for r in reports) for _, k in KINDS}
+    more = {k: f"+{sum(r['kind'] == k for r in repeats)} repeats, +{sum(t['n'] for t in tallies if t['kind'] == k)} "
+               "tallied" for k in ("non-finite", "nondeterministic")}
     print(f"ERGO_NAN in {Path(a.log).name}: checks on in {on} workers; {count['non-finite']} first non-finite reports "
-          f"(+{len(repeats)} repeats), {count['nondeterministic']} nondeterministic kernels, {count['remap']} remap "
-          f"faults, {count['routes']} invalid routes")
+          f"({more['non-finite']}), {count['nondeterministic']} nondeterministic kernels ({more['nondeterministic']}), "
+          f"{count['remap']} remap faults, {count['routes']} invalid routes")
     nondet = [r for r in reports if r["kind"] == "nondeterministic"]
     for r in [r for r in reports if r["kind"] != "nondeterministic"] + nondet[:5]:
         verdict = [line for line in r["lines"] if line.startswith(("NaN first appears", "came from upstream",
@@ -184,13 +199,24 @@ def cmd_reports(a):
         print("non-finite sites (reports + repeats): " + ", ".join(f"{k} x{n}" for k, n in
                                                                   sorted(sites.items(), key=lambda kv: -kv[1])))
     nan_rows = [r for r in rows if r.get("outcome") == "nan"]
-    if nan_rows:
+    if nan_rows:   # 2 s of slack: the log's timestamps are whole seconds
         times = [r["ts"] for r in reports + repeats if r["kind"] == "non-finite"]
-        seen = [r for r in nan_rows if any(r["start"] - 2 <= t <= r["end"] + 2 for t in times)]
-        unseen = ", ".join("{id} ({pass} rep {rep})".format(**r) for r in nan_rows if r not in seen)
-        print(f"NaN responses with an ERGO_NAN non-finite report while they ran: {len(seen)} of {len(nan_rows)}"
-              + (f"; without one: {unseen} -> not seen by the checks: after the logits (sampler, logprobs) or "
-                 "unchecked" if unseen else ""))
+        spans = [(t["t0"], t["t1"]) for t in tallies if t["kind"] == "non-finite"]
+        seen = [r for r in nan_rows if any(r["start"] - 2 <= t <= r["end"] + 2 for t in times)
+                or any(t0 <= r["end"] + 2 and t1 >= r["start"] - 2 for t0, t1 in spans)]
+        caps = [ts for (_, kind), ts in capped.items() if kind == "non-finite"]
+        doubt = [r for r in nan_rows if r not in seen and caps and r["end"] + 2 >= min(caps)]
+        unseen = [r for r in nan_rows if r not in seen and r not in doubt]
+        fmt = "{id} ({pass} rep {rep})".format
+        line = f"NaN responses with an ERGO_NAN non-finite report while they ran: {len(seen)} of {len(nan_rows)}"
+        if doubt:
+            line += (f"; inconclusive (non-finite repeats capped on {len(caps)} workers from "
+                     f"{time.strftime('%H:%M:%S', time.localtime(min(caps)))}, so a report may be unlogged): "
+                     + ", ".join(fmt(**r) for r in doubt))
+        if unseen:
+            line += (f"; without one: {', '.join(fmt(**r) for r in unseen)} -> not seen by the checks: after the "
+                     "logits (sampler, logprobs) or unchecked")
+        print(line)
     return 0
 
 

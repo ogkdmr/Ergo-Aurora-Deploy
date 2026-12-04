@@ -9,8 +9,10 @@ eagerly (no decode graphs). The first non-finite site of a forward pass is logge
 the ranks, the shape, the count, the first rows and the tokens they belong to; at MoE sites also those tokens'
 routes and remap's bookkeeping. Then the site's inputs are checked, so the report says whether the values first go
 non-finite there or came in from upstream. Checks stop for the rest of that pass: everything downstream is
-non-finite as well. A later failure at a reported (layer, site) is one WARNING line. Every line starts with
-`ERGO_NAN #<report>`, for grep.
+non-finite as well. A later failure at a reported (layer, site) is one WARNING line, up to MAX_REPEATS per kind; past
+that, failures are tallied: a WARNING line with their count, forward passes and time range, at most every TALLY_S
+seconds, so a client can still tell which of its requests ran while one happened. Every line starts with
+`ERGO_NAN`, for grep.
 
 Only rows a kernel writes are checked. vllm_xpu_kernels' remap_hidden_states (csrc/moe/remap_hidden_states.cpp, and
 the `_use_ref` path of XpuFusedMoe) writes rows [0, total) of the permuted buffer, total = sum(rows_per_expert),
@@ -25,7 +27,9 @@ ERGO_NAN_REPLAY=1 also reruns each local (collective-free) kernel on the same in
 for bit. A mismatch means a kernel read memory it does not own or raced; that corrupts finite values too.
 ERGO_NAN_DUMP=<dir> saves a small .pt summary of each reported site there.
 """
+import math
 import os
+import time
 from dataclasses import dataclass
 
 import torch
@@ -36,7 +40,8 @@ ENABLED = os.environ.get("ERGO_NAN_CHECK", "0") == "1"
 REPLAY = ENABLED and os.environ.get("ERGO_NAN_REPLAY", "0") == "1"
 DUMP_DIR = (os.environ.get("ERGO_NAN_DUMP") or None) if ENABLED else None
 SHOW = 8            # rows, tokens and routes listed per report
-MAX_REPEATS = 200   # one-line repeat warnings per process and kind
+MAX_REPEATS = 200   # one-line repeat warnings per process and kind; later failures are tallied
+TALLY_S = 10.0      # seconds between tally lines of a kind
 # validate_remap's error counts; all zero for a correct remap.
 REMAP_ERRORS = ("bad_ids", "bad_counts", "count_mismatch", "nonlocal_not_minus1", "out_of_range", "duplicates",
                 "unhit", "wrong_segment")
@@ -195,11 +200,15 @@ class Checker:
         self.skip = False         # this pass has reported its first non-finite site
         self.replaying = False    # a replay is running: checks it reaches are the replay's, not the forward pass's
         self.positions = None
+        self.tallies = {}         # kind -> failures past the repeat cap not yet in a tally line
+        self.clock = time.time
 
     def begin_pass(self, positions=None):
         self.passes += 1
         self.skip = False
         self.positions = positions
+        if self.tallies:
+            self._flush_tallies()
 
     # ---- the checks ------------------------------------------------------------------------------------------
     def check(self, layer, site, outputs, *, inputs=None, routes=None, rows="tokens", valid=None, replay=None,
@@ -308,8 +317,8 @@ class Checker:
         return f"layer={layer} site={site} pp={self.pp} tp={self.tp}"
 
     def _first(self, layer, site, kind, repeat_line) -> int | None:
-        """A new report id if (layer, site, kind) has had no full report yet; otherwise log the one-line repeat
-        (rate-limited) and return None."""
+        """A new report id if (layer, site, kind) has had no full report yet; otherwise log the one-line repeat, or
+        past MAX_REPEATS of this kind add the failure to a tally, and return None."""
         self.reports += 1
         if (layer, site, kind) not in self.reported:
             self.reported.add((layer, site, kind))
@@ -318,8 +327,26 @@ class Checker:
         if n <= MAX_REPEATS:
             self.log.warning("ERGO_NAN #%d repeat %s: %s, forward pass %d: %s%s", self.reports, kind,
                              self._where(layer, site), self.passes, repeat_line,
-                             f" (no more {kind} repeats are logged)" if n == MAX_REPEATS else "")
+                             f" (further {kind} repeats are tallied)" if n == MAX_REPEATS else "")
+            return None
+        now = self.clock()
+        t = self.tallies.setdefault(kind, {"n": 0, "logged": -math.inf})
+        if not t["n"]:
+            t["t0"], t["p0"] = now, self.passes
+        t["n"], t["t1"], t["p1"] = t["n"] + 1, now, self.passes
+        self._flush_tallies()
         return None
+
+    def _flush_tallies(self):
+        """Log each kind's pending tally once TALLY_S has passed since its last one: at the failure that starts it
+        (the first one right away) or at a later pass's start, so the last failures of a burst are logged too."""
+        now = self.clock()
+        for kind, t in self.tallies.items():
+            if t["n"] and now - t["logged"] >= TALLY_S:
+                self.log.warning("ERGO_NAN tally %s: %d more events in forward passes %d..%d at %.3f..%.3f (epoch s; "
+                                 "repeat lines are capped at %d per worker)", kind, t["n"], t["p0"], t["p1"], t["t0"],
+                                 t["t1"], MAX_REPEATS)
+                t["n"], t["logged"] = 0, now
 
     def _emit(self, n, lines):
         for line in lines:

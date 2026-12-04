@@ -3,6 +3,7 @@ is reported with its layer, site, ranks, rows and tokens, and with whether its i
 is validated against the kernel's contract. Pure torch on CPU, tiny tensors (no vLLM)."""
 import logging
 import os
+import re
 import subprocess
 import sys
 
@@ -124,9 +125,36 @@ def test_repeats_are_capped_per_kind(log, monkeypatch):
     for _ in range(4):
         c.begin_pass()
         c.check(1, "attn.core", {"o": torch.tensor([[NAN]])})
-    kinds = [m.split(" repeat ")[1].split(":")[0] for m in warnings_(log)]
-    assert kinds == ["nondeterministic", "nondeterministic", "non-finite", "non-finite"]
-    assert warnings_(log)[1].endswith("(no more nondeterministic repeats are logged)")
+    repeats = [m for m in warnings_(log) if re.match(r"ERGO_NAN #\d+ repeat ", m)]
+    assert [m.split(" repeat ")[1].split(":")[0] for m in repeats] == ["nondeterministic", "nondeterministic",
+                                                                         "non-finite", "non-finite"]
+    assert repeats[1].endswith("(further nondeterministic repeats are tallied)")
+    tallies = [m.split("tally ")[1].split(":")[0] for m in warnings_(log) if m.startswith("ERGO_NAN tally ")]
+    assert tallies == ["nondeterministic", "non-finite"]   # each kind's 4th failure, past its own cap
+
+
+def test_failures_past_the_repeat_cap_are_tallied_with_their_passes_and_times(log, monkeypatch):
+    """Copilot (PR #25): past the repeat cap the checks still saw failures but logged nothing, so nan_probe could
+    call a NaN response 'not seen by the checks'. Capped failures are tallied: a WARNING line with their count,
+    forward passes and exact time range, at most every TALLY_S per kind, and flushed at the next pass after that."""
+    monkeypatch.setattr(nan_check, "MAX_REPEATS", 1)
+    monkeypatch.setattr(nan_check, "TALLY_S", 60.0)
+    now = [1000.0]
+    c = checker()
+    c.clock = lambda: now[0]
+    for _ in range(4):                    # a report, a repeat, then two tallied failures
+        now[0] += 1.0
+        c.begin_pass()
+        c.check(1, "attn.core", {"o": torch.tensor([[NAN]])})
+    tallies = [m for m in warnings_(log) if " tally " in m]
+    assert warnings_(log)[0].endswith("(further non-finite repeats are tallied)")
+    assert tallies == ["ERGO_NAN tally non-finite: 1 more events in forward passes 3..3 at 1003.000..1003.000 "
+                       "(epoch s; repeat lines are capped at 1 per worker)"]   # the first one at once
+    now[0] += 61.0
+    c.begin_pass()                        # no failure: the pending tally is flushed all the same
+    tallies = [m for m in warnings_(log) if " tally " in m]
+    assert tallies[1] == ("ERGO_NAN tally non-finite: 1 more events in forward passes 4..4 at 1004.000..1004.000 "
+                          "(epoch s; repeat lines are capped at 1 per worker)")
 
 
 def test_checks_stop_for_the_rest_of_the_pass_after_the_first_failure(log, monkeypatch):

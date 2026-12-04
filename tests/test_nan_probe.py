@@ -204,8 +204,8 @@ def test_reports_summarize_the_server_log_and_match_nan_responses(tmp_path):
     r = reports(tmp_path, SERVE_LOG, requests)
     assert r.returncode == 0, r.stdout + r.stderr
     out = r.stdout.splitlines()
-    assert out[0] == ("ERGO_NAN in serve.log: checks on in 2 workers; 2 first non-finite reports (+1 repeats), "
-                      "1 nondeterministic kernels, 0 remap faults, 0 invalid routes")
+    assert out[0] == ("ERGO_NAN in serve.log: checks on in 2 workers; 2 first non-finite reports (+1 repeats, +0 "
+                      "tallied), 1 nondeterministic kernels (+0 repeats, +0 tallied), 0 remap faults, 0 invalid routes")
     assert out[1] == ("  non-finite #1 Worker_PP1_TP2 pp=1 tp=2 at 10:20:05: layer=33 site=moe.gemm2 | NaN first "
                       "appears at moe.gemm2: its inputs are finite | replay of moe.gemm2 on the same inputs: gemm2_out "
                       "is finite, so the non-finite values did not reproduce (nondeterministic kernel)")
@@ -222,8 +222,47 @@ def test_reports_summarize_the_server_log_and_match_nan_responses(tmp_path):
 def test_reports_of_a_clean_log_and_of_a_missing_one(tmp_path):
     r = reports(tmp_path, SERVE_LOG.split("(Worker_PP1_TP2 pid=21) ERROR")[0])
     assert r.returncode == 0 and r.stdout.splitlines() == [
-        "ERGO_NAN in serve.log: checks on in 2 workers; 0 first non-finite reports (+0 repeats), 0 nondeterministic "
-        "kernels, 0 remap faults, 0 invalid routes"], r.stdout
+        "ERGO_NAN in serve.log: checks on in 2 workers; 0 first non-finite reports (+0 repeats, +0 tallied), 0 "
+        "nondeterministic kernels (+0 repeats, +0 tallied), 0 remap faults, 0 invalid routes"], r.stdout
     r = subprocess.run([sys.executable, str(SCRIPTS / "nan_probe.py"), "reports", str(tmp_path / "missing.log")],
                        capture_output=True, text=True, timeout=60)
     assert r.returncode == 1 and "no server log" in r.stdout
+
+
+CAPPED_LOG = """\
+(Worker_PP0_TP0 pid=20) WARNING 12-04 10:07:01 [nan_check.py:400] ERGO_NAN checks on (pp=0 tp=0, replay on, dump off): x
+(Worker_PP0_TP0 pid=20) ERROR 12-04 10:10:00 [nan_check.py:300] ERGO_NAN #1 nondeterministic kernel output in forward \
+pass 1: layer=1 site=attn.qkv pp=0 tp=0: a rerun on the same inputs is not bit-identical
+(Worker_PP0_TP0 pid=20) WARNING 12-04 10:10:01 [nan_check.py:300] ERGO_NAN #2 repeat nondeterministic: layer=1 \
+site=attn.qkv pp=0 tp=0, forward pass 2: qkv differs in 1 rows, first rows [0]
+(Worker_PP0_TP0 pid=20) ERROR 12-04 10:20:00 [nan_check.py:300] ERGO_NAN #3 first non-finite value of forward pass 9 \
+(1 tokens, positions 5..5): layer=7 site=attn.core pp=0 tp=0
+(Worker_PP0_TP0 pid=20) WARNING 12-04 10:21:00 [nan_check.py:300] ERGO_NAN #4 repeat non-finite: layer=7 \
+site=attn.core pp=0 tp=0, forward pass 12: o 1 non-finite in 1 rows, first rows [0] (further non-finite repeats are \
+tallied)
+(Worker_PP0_TP0 pid=20) WARNING 12-04 10:31:00 [nan_check.py:300] ERGO_NAN tally non-finite: 40 more events in \
+forward passes 20..60 at {t0:.3f}..{t1:.3f} (epoch s; repeat lines are capped at 200 per worker)
+"""
+
+
+def test_reports_after_the_repeat_cap_match_tallies_and_call_the_rest_inconclusive(tmp_path):
+    """Copilot (PR #25): past the repeat cap a NaN response could be called 'not seen by the checks'. A tally line
+    covers its time range; a response after the cap that nothing covers is inconclusive, not unseen. Repeats are
+    counted per kind (a capped nondeterministic site's repeats are not non-finite ones)."""
+    log = CAPPED_LOG.format(t0=at("10:25:00"), t1=at("10:30:00"))
+    requests = [{"meta": {"started": "2026-12-04T10:00:00"}},
+                {"pass": "c1x1", "rep": 1, "id": "before_cap", "outcome": "nan", "start": at("10:15:00"),
+                 "end": at("10:15:30")},
+                {"pass": "c1x1", "rep": 1, "id": "in_tally", "outcome": "nan", "start": at("10:26:00"),
+                 "end": at("10:26:30")},
+                {"pass": "c1x1", "rep": 1, "id": "after_cap", "outcome": "nan", "start": at("10:40:00"),
+                 "end": at("10:40:30")}]
+    r = reports(tmp_path, log, requests)
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = r.stdout.splitlines()
+    assert out[0] == ("ERGO_NAN in serve.log: checks on in 1 workers; 1 first non-finite reports (+1 repeats, +40 "
+                      "tallied), 1 nondeterministic kernels (+1 repeats, +0 tallied), 0 remap faults, 0 invalid routes")
+    assert out[-1] == ("NaN responses with an ERGO_NAN non-finite report while they ran: 1 of 3; inconclusive "
+                       "(non-finite repeats capped on 1 workers from 10:21:00, so a report may be unlogged): after_cap "
+                       "(c1x1 rep 1); without one: before_cap (c1x1 rep 1) -> not seen by the checks: after the "
+                       "logits (sampler, logprobs) or unchecked")

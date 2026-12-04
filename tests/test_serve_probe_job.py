@@ -406,7 +406,7 @@ def test_nanhunt_serves_triton_then_torch_with_the_checks_on_and_counts_nan_resp
         assert f"nan probe {v}: 48 requests, 1 nan in 1 prompts, 0 errors, 0 skipped" in s
         assert "nan failures by prompt: code_rust (c4x1 rep 1)" in s
         report = (out / v / "nanhunt.txt").read_text()
-        assert "checks on in 1 workers; 1 first non-finite reports (+0 repeats)" in report
+        assert "checks on in 1 workers; 1 first non-finite reports (+0 repeats, +0 tallied)" in report
         assert "layer=33 site=moe.gemm2 | NaN first appears at moe.gemm2: its inputs are finite" in report
         assert "NaN responses with an ERGO_NAN non-finite report while they ran: 1 of 1" in report
         assert (out / v / "ergo_nan.log").read_text().count("ERGO_NAN") == 3

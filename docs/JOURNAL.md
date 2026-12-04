@@ -318,7 +318,7 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
     - at MoE sites: each token's `topk_ids`, weights, local experts and `unperm_to_perm` row, the permuted row's expert segment, and `rows_per_expert` (sum, min, max);
     - then the inputs are checked ("NaN first appears at <site>: its inputs are finite", or "came from upstream");
     - and the site is rerun on the same inputs ("did not reproduce (nondeterministic kernel)" or "deterministic from these inputs"). Attention also scans the layer's KV cache.
-  - **After a report,** checks stop for the rest of that pass. A later failure at a reported site is one WARNING line, capped per kind.
+  - **After a report,** checks stop for the rest of that pass. A later failure at a reported site is one WARNING line, capped per kind. Past the cap, failures are tallied in a line with their count, forward passes and time range (PR #25 review), so nan_probe can still match NaN responses; it calls an unmatched one after a cap inconclusive.
   - **`ERGO_NAN_REPLAY=1`** reruns every local kernel and compares the two outputs bit for bit; a third run says which one was odd. The collectives are never rerun: a rerun on one rank would hang the others. Neither is the attention op (PR #25 review): it writes the KV cache, so a rerun would overwrite the write under test, and an attention report scans the cache before anything reruns. **`ERGO_NAN_DUMP=<dir>`** saves a small `.pt` per report.
 - **The permuted layout,** from vllm_xpu_kernels 0.1.11.2.dev0+ga692986 (frameworks/2026.1.0):
   - **The `_use_ref` path** (`moe_utils.ref_fused_moe`) runs the same `remap_hidden_states`, then loops over the local experts in order on rows `[offset, offset + rows_per_expert[e])`.
