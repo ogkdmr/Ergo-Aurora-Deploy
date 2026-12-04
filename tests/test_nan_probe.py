@@ -286,3 +286,24 @@ def test_reports_match_a_tallys_first_and_last_failure_not_the_range_between(tmp
     assert r.stdout.splitlines()[-1] == ("NaN responses with an ERGO_NAN non-finite report while they ran: 1 of 2; "
                                          "inconclusive (non-finite repeats capped on 1 workers from 10:30:00, so a "
                                          "report may be unlogged): inside (c16x2 rep 1)")
+
+
+def test_reports_list_a_failed_report_and_a_response_during_it_is_inconclusive(tmp_path):
+    """Copilot (PR #25): 'report failed' (a failure the checks saw, its report lost) was ignored, so a NaN response
+    while it happened was 'not seen by the checks'. It is listed, and that response is inconclusive."""
+    log = ("(Worker_PP0_TP0 pid=20) WARNING 12-04 10:07:01 [nan_check.py:400] ERGO_NAN checks on (pp=0 tp=0): x\n"
+           "(Worker_PP0_TP0 pid=20) ERROR 12-04 10:20:00 [nan_check.py:300] ERGO_NAN #1 report failed at layer=3 "
+           "site=attn.core pp=0 tp=0: OSError: [Errno 28] No space left on device\n")
+    requests = [{"meta": {"started": "2026-12-04T10:00:00"}},
+                {"pass": "c1x1", "rep": 1, "id": "during", "outcome": "nan", "start": at("10:19:50"),
+                 "end": at("10:20:10")},
+                {"pass": "c1x1", "rep": 1, "id": "later", "outcome": "nan", "start": at("10:30:00"),
+                 "end": at("10:30:10")}]
+    r = reports(tmp_path, log, requests)
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = r.stdout.splitlines()
+    assert out[1] == ("  Worker_PP0_TP0 at 10:20:00: report failed at layer=3 site=attn.core pp=0 tp=0: OSError: "
+                      "[Errno 28] No space left on device")
+    assert out[-1] == ("NaN responses with an ERGO_NAN non-finite report while they ran: 0 of 2; inconclusive (a "
+                       "report failed while they ran, so its failure is unlogged): during (c1x1 rep 1); without one: "
+                       "later (c1x1 rep 1) -> not seen by the checks: after the logits (sampler, logprobs) or unchecked")

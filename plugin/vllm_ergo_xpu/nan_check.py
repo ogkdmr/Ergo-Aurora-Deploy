@@ -444,7 +444,10 @@ class Checker:
                     lines.append(f"replay of {site} on the same inputs: {k} has {s2['count']} non-finite, "
                                  + ("at the same elements (deterministic from these inputs)" if same else
                                     "at other elements (nondeterministic kernel)"))
-        lines += self._dump(n, layer, site, outputs, inputs, routes, first["rows"], tokens)
+        try:   # optional: a full or unwritable dump directory must not cost the report
+            lines += self._dump(n, layer, site, outputs, inputs, routes, first["rows"], tokens)
+        except Exception as e:
+            lines.append(f"dump failed: {type(e).__name__}: {e}")
         self._emit(n, lines)
 
     def _report_invalid(self, layer, site, valid, routes, kind):

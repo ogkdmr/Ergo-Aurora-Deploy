@@ -20,7 +20,8 @@ replay line, and the sites that failed again; repeats and tallies are counted pe
 JSONL), each NaN response is matched with the non-finite reports, repeats and tallied failures (a tally's first and
 last) logged while it ran: by time, so with requests in flight together a match does not say whose failure it was. A
 NaN response with none was not seen by the checks, so it came after the logits (the sampler, the logprobs) or from a
-place they do not cover; once a worker caps its repeat lines, an unmatched response after that is inconclusive.
+place they do not cover; once a worker caps its repeat lines, an unmatched response after that is inconclusive, and
+so is one that ran while a report failed (listed with the reports).
 
 Exit status. run: 1 if a request failed for another reason (an HTTP error, a timeout, a response without logprobs):
 the server broke. NaN failures are findings, as DRIFT verdicts are for quality_probe.py. reports: 1 if the log is
@@ -125,10 +126,11 @@ KINDS = (("first non-finite value", "non-finite"), ("nondeterministic kernel out
 
 
 def parse_log(path, year):
-    """(workers with the checks on, reports in log order, repeats, tallies, capped). A report: dict(kind, who, n, ts,
-    layer, site, pp, tp, lines); the who/n pair groups a report's lines (report ids count per worker process). A
-    tally: dict(kind, who, n, t0, t1). capped: (worker, kind) -> when its repeat lines stopped."""
-    on, reports, repeats, tallies, capped, by_key = 0, [], [], [], {}, {}
+    """(workers with the checks on, reports in log order, repeats, tallies, capped, failed). A report: dict(kind, who,
+    n, ts, layer, site, pp, tp, lines); the who/n pair groups a report's lines (report ids count per worker process). A
+    tally: dict(kind, who, n, t0, t1). capped: (worker, kind) -> when its repeat lines stopped. failed: dict(ts, who,
+    line) of each 'report failed', a failure the checks saw whose report was lost."""
+    on, reports, repeats, tallies, capped, failed, by_key = 0, [], [], [], {}, [], {}
     for raw in Path(path).read_text(errors="replace").splitlines():
         m = LINE.match(raw)
         if not m:
@@ -151,6 +153,9 @@ def parse_log(path, year):
             if msg.endswith(CAPPED):
                 capped[key[0], kind] = min(capped.get((key[0], kind), ts), ts)
             continue
+        if msg.startswith("report failed"):   # before the id lookup: its id may be an earlier report's
+            failed.append({"ts": ts, "who": key[0], "line": msg})
+            continue
         if key in by_key:
             by_key[key]["lines"].append(msg)
             continue
@@ -161,7 +166,7 @@ def parse_log(path, year):
         by_key[key] = r = {"kind": kind, "who": key[0], "n": key[2], "ts": ts, "lines": [msg],
                            **(w.groupdict() if w else {"layer": "?", "site": "?", "pp": "?", "tp": "?"})}
         reports.append(r)
-    return on, reports, repeats, tallies, capped
+    return on, reports, repeats, tallies, capped, failed
 
 
 def cmd_reports(a):
@@ -171,7 +176,7 @@ def cmd_reports(a):
     rows = qp.load_jsonl(a.requests) if a.requests and Path(a.requests).is_file() else []
     meta = next((r["meta"] for r in rows if "meta" in r), {})
     year = int(meta.get("started", time.strftime("%Y"))[:4])
-    on, reports, repeats, tallies, capped = parse_log(a.log, year)
+    on, reports, repeats, tallies, capped, failed = parse_log(a.log, year)
     count = {k: sum(r["kind"] == k for r in reports) for _, k in KINDS}
     more = {k: f"+{sum(r['kind'] == k for r in repeats)} repeats, +{sum(t['n'] for t in tallies if t['kind'] == k)} "
                "tallied" for k in ("non-finite", "nondeterministic")}
@@ -185,6 +190,8 @@ def cmd_reports(a):
         head = r["lines"][0] if r["kind"] != "non-finite" else f"layer={r['layer']} site={r['site']}"
         print(f"  {r['kind']} #{r['n']} {r['who'] or '?'} pp={r['pp']} tp={r['tp']} at "
               f"{time.strftime('%H:%M:%S', time.localtime(r['ts']))}: {head}" + "".join(f" | {v}" for v in verdict))
+    for f in failed:
+        print(f"  {f['who'] or '?'} at {time.strftime('%H:%M:%S', time.localtime(f['ts']))}: {f['line']}")
     if nondet:   # a kernel that is nondeterministic by design shows up at every layer: one line per site
         by_site = {}
         for r in nondet:
@@ -207,14 +214,22 @@ def cmd_reports(a):
         times += [t[end] for t in tallies if t["kind"] == "non-finite" for end in ("t0", "t1")]
         seen = [r for r in nan_rows if any(r["start"] - 2 <= t <= r["end"] + 2 for t in times)]
         caps = [ts for (_, kind), ts in capped.items() if kind == "non-finite"]
-        doubt = [r for r in nan_rows if r not in seen and caps and r["end"] + 2 >= min(caps)]
-        unseen = [r for r in nan_rows if r not in seen and r not in doubt]
+        gaps = [(f["ts"], "a report failed while they ran, so its failure is unlogged") for f in failed]
+
+        def doubt(r):   # why an unmatched NaN response is inconclusive; None if it is not
+            if caps and r["end"] + 2 >= min(caps):
+                return (f"non-finite repeats capped on {len(caps)} workers from "
+                        f"{time.strftime('%H:%M:%S', time.localtime(min(caps)))}, so a report may be unlogged")
+            return next((why for t, why in gaps if r["start"] - 2 <= t <= r["end"] + 2), None)
+
+        why = {}
+        for r in [r for r in nan_rows if r not in seen and doubt(r)]:
+            why.setdefault(doubt(r), []).append(r)
+        unseen = [r for r in nan_rows if r not in seen and not doubt(r)]
         fmt = "{id} ({pass} rep {rep})".format
         line = f"NaN responses with an ERGO_NAN non-finite report while they ran: {len(seen)} of {len(nan_rows)}"
-        if doubt:
-            line += (f"; inconclusive (non-finite repeats capped on {len(caps)} workers from "
-                     f"{time.strftime('%H:%M:%S', time.localtime(min(caps)))}, so a report may be unlogged): "
-                     + ", ".join(fmt(**r) for r in doubt))
+        for reason, doubtful in why.items():
+            line += f"; inconclusive ({reason}): " + ", ".join(fmt(**r) for r in doubtful)
         if unseen:
             line += (f"; without one: {', '.join(fmt(**r) for r in unseen)} -> not seen by the checks: after the "
                      "logits (sampler, logprobs) or unchecked")

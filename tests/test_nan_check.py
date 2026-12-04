@@ -278,6 +278,19 @@ def test_dump_writes_a_small_summary(tmp_path, log):
     assert any(f"dumped to {path}" in m for m in errors(log))
 
 
+def test_a_failed_dump_keeps_the_report(tmp_path, log):
+    """Copilot (PR #25): an unwritable dump directory raised before the report was logged, leaving only 'report
+    failed' while the site counted as reported. The report is logged with the dump's failure in it."""
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("")
+    c = checker(dump_dir=str(blocker))
+    c.begin_pass()
+    assert not c.check(2, "attn.core", {"o": torch.tensor([[NAN]])})
+    text = "\n".join(errors(log))
+    assert "ERGO_NAN #1 first non-finite value of forward pass 1: layer=2 site=attn.core pp=1 tp=2" in text
+    assert "ERGO_NAN #1 dump failed: FileExistsError" in text and "report failed" not in text
+
+
 def test_kv_cache_report_counts_non_finite_values_in_chunks():
     class Attn:
         kv_cache = torch.zeros(2, 5, 3, 4)
