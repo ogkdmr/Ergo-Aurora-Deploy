@@ -5,8 +5,8 @@ Outputs here are random sequences of text and control tokens, well-formed or not
 DelegatingParser and by ErgoParser alone: streamed one token per delta, split at random points, in one delta, and
 non-streaming (on the server also /v1/responses' final parse with the streamed parser). All must agree, and the server
 must give what ErgoParser gives. Two differences come from vLLM and stay (data/parser_golden.json pins them on
-well-formed turns): a call whose body is not JSON streams with empty arguments but parses with the raw body, and the
-server's non-streaming parse drops whitespace-only content next to calls.
+well-formed turns): a call whose body is not a JSON object streams with empty arguments but parses with the raw body,
+and the server's non-streaming parse drops whitespace-only content next to calls.
 """
 import importlib.util
 import json
@@ -58,9 +58,10 @@ def comparable(result):
     """A parse result, up to the two differences vLLM keeps between deliveries (module docstring)."""
     def args(arguments):
         try:
-            return json.loads(arguments)
+            value = json.loads(arguments)
         except ValueError:
-            return "<not JSON>"
+            value = None
+        return value if isinstance(value, dict) else "<not a JSON object>"
 
     calls = [(c["name"], args(c["arguments"])) for c in result["calls"]]
     content = result["content"] if result["content"].strip() or not calls else ""
@@ -71,6 +72,7 @@ def comparable(result):
           suppress_health_check=[HealthCheck.too_slow])
 @given(parts=PARTS, end=END, thinking=st.booleans(), data=st.data())
 @example(parts=["r", 2, "a", 1, "more", 2, "b"], end="<ctrl100>", thinking=True, data=None)   # 5 then 3 tokens
+@example(parts=[3, '"', '"', 4], end="<ctrl100>", thinking=False, data=None)   # a JSON string as the call body
 def test_any_split_parses_like_single_tokens_and_like_non_streaming(replayer, prompts, parts, end, thinking, data):
     tok = replayer.tok
     out = ids_of(tok, *parts) + {"<ctrl100>": [tok.control_ids["<ctrl100>"]], "<eos>": [tok.eos_token_id]}.get(end, [])

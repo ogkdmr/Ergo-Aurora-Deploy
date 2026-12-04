@@ -29,10 +29,15 @@ from .tokenizer import FUNCTION_END, FUNCTION_START, INTERACTION_START, REASONIN
 
 def _ergo_arg_converter(raw_call: str, partial: bool) -> str:
     # The call body is `{"name":...,"arguments":{...}}`. Arguments are sent once complete,
-    # re-serialized with JSON's default separators like the reference.
+    # re-serialized with JSON's default separators like the reference. A body that is JSON
+    # but not an object raises ValueError, which the engine handles as it does invalid JSON
+    # (an AttributeError from `.get` escaped it and failed the whole request).
     if partial:
         return ""
-    args = json.loads(raw_call).get("arguments")
+    call = json.loads(raw_call)
+    if not isinstance(call, dict):
+        raise ValueError(f"an Ergo call body is a JSON object, not {type(call).__name__}")
+    args = call.get("arguments")
     return "{}" if args is None else json.dumps(args, ensure_ascii=False)
 
 

@@ -167,3 +167,18 @@ def test_registered_parsers_never_answer_with_control_token_text(ergo, parts, co
     request = _request(tools=WEATHER)
     reasoning, got, calls = _parse(_registered_parser(ergo, request), ergo, ids_of(ergo, *parts), request)
     assert (got, calls) == (content, []) and "<ctrl" not in reasoning
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("body", ['""', "[1, 2]", '[{"name":"get_weather","arguments":{}}]', "null"])
+def test_a_call_body_that_is_json_but_not_an_object_is_no_crash(ergo, streaming, body):
+    """`.get` on such a body raised an AttributeError that vLLM's engine doesn't catch, failing the request."""
+    request = _request(tools=WEATHER)
+    parser = _registered_parser(ergo, request)
+    ids = ids_of(ergo, "r", 2, "ok", 3, body, 4, 100)
+    if streaming:
+        reasoning, content, calls = _stream(parser, ergo, ids, request, ids_of(ergo, "\nAssistant", 0, 1))
+    else:
+        reasoning, content, calls = _parse(parser, ergo, ids, request)
+    assert (reasoning, content) == ("r", "ok")
+    assert all(not call["arguments"] or not call["arguments"].startswith("{") for call in calls)
