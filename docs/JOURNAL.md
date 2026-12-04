@@ -4,45 +4,55 @@ Read this before working on the repo, and append to it after. Entries are newest
 done, what was learned, what comes next, and failed attempts as well as successes. Job IDs refer to PBS jobs on
 Aurora; their logs are under `logs/` in the checkout that submitted them (gitignored).
 
-## Resume here (status as of 2026-12-03)
+## Resume here (status as of 2026-12-04 07:10 UTC)
 
-**Goal.** Serve Amazon Ergo (1.1T MoE, MXFP4) on Aurora as the backend of many parallel coding agents (Codex, Claude
-Code, Hermes, Pi). Endpoints are launched by **Aegis** (`ogkdmr/Aegis`, `~/phd/Aegis`) through **ExaForge**
-(`ogkdmr/ExaForge`, `~/postdoc/ExaForge`; plan and journal in its `plans/swarm.md`). This repo provides the vLLM
-plugin, kernels and serving recipe.
+**Goal.** Serve Amazon Ergo (1.1T MoE, MXFP4) on Aurora as the backend of many parallel coding agents (Codex, Claude Code,
+OpenClaude, Pi, Hermes). Endpoints are launched by **Aegis** (`ogkdmr/Aegis`) through **ExaForge** (`ogkdmr/ExaForge`; its
+plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, kernels and serving recipe.
 
-**Works today (on `main`):**
-- One node, TP=4 × PP=3, offline generation.
-- Fused Triton kernels, on by default: 1.79× batch-1 decode.
-- Opt-in XPU decode graphs: a further 1.26–1.55× at batch 1.
-- Bench/profiling harness and PBS job scripts.
+**Merged and node-validated:**
+- *This repo:*
+  - plugin with fused Triton kernels (#1);
+  - chat features and `vllm serve` for all three agent protocols (#2, #3);
+  - bench and profiling harness (#12);
+  - pip package and CPU CI (#14, PR #18).
+- *Aegis:* PR #7, which adds the current-stack module mode, TP×PP and multi-node instances, multi-target broadcast staging and
+  fail-fast.
+- *ExaForge:*
+  - #23, swarm Phase 1;
+  - #24, the Ergo backend;
+  - #26, swarm hardening;
+  - Aegis pin bumped to e8704d5.
 
-**In flight:**
+**Key measurements** (README "Serving agents" and "Performance"):
+- Decode, eager with Triton: ~11 tok/s single stream, ~300 tok/s aggregate at 64 concurrent. Prefill: 3.3K tok/s.
+- KV capacity, 1 node: ~21 × 60K contexts in BF16, ~41 with FP8 KV.
+- 2-node endpoint (TP4×PP6): ~179 × 60K contexts per endpoint, about 4.3× the density per node.
+- Aegis staging: 626 GB in 823–1071 s; then healthy in ~130 s.
+- All five harnesses pass the toy swarm against real Ergo.
 
-| Work | Where | State |
-|---|---|---|
-| #2 chat features (tokenizer, renderer, `ergo` parsers) | branch `chat-features`, worktree `~/ergo-chat` | CPU-verified (66 tests). Node test job 9158521 pending. |
-| #3 `vllm serve` for harnesses | same branch: `scripts/serve_ergo.sh`, `scripts/probe_api.py`, `scripts/pbs_serve_probe.sh` | Job 9158521 tests all three routes plus OpenClaude and Claude Code. |
-| Aegis stack and Ergo launch (ExaForge #14, #16–#18) | Aegis branch `ergo-support`, worktree `~/wt/aegis-ergo` | Subagent implementing; draft PR to follow. |
-| Ergo as swarm backend (ExaForge #19) | ExaForge branch `ergo-backend`, `~/wt/exaforge-ergo` | Subagent implementing. |
-| Swarm Phase 1 core, adapters, KV admission (ExaForge #13, #20–#22) | ExaForge branch `swarm-phase1`, `~/wt/exaforge-swarm` | Subagent implementing. |
-
-**Next (in order):**
-1. Merge #2/#3 after node validation.
-2. Make the plugin pip-installable (#14).
-3. Agent-workload benchmark (#15) and FP8 KV (#17).
-4. Long-context and allocator check (#7).
-5. Two-node endpoints (#16).
-6. Accuracy validation (#6).
-7. The remaining items, as listed in the README roadmap.
+**Open, by area:**
+- *ExaForge #25 (Codex/Pi/Hermes adapters):* Copilot round-2 fixes, then a merge of main (with #26), a final 5-harness node run,
+  and the merge itself. It closes ExaForge #20, #8 and #9.
+- *Serving:*
+  - #4: decode graphs hang with concurrent long contexts; serve eagerly;
+  - #17: FP8 KV quality;
+  - #7: needle tests;
+  - #15: agent-workload benchmark, including 2-node decode latency;
+  - #16: decide the 2-node vs 1-node policy.
+- *Not started:* #5 (MXFP8), #6 (accuracy), #8 (PBS/multi-replica, largely covered by Aegis), #11 (dspark speculative decoding),
+  #13 (upstream), #10 (XPU tests).
+- *ExaForge:* #18 and #19 need a 16-node run; #22 needs a live admission run; #27 holds the Aegis follow-ups; plus #10, #11,
+  #12 and #15.
 
 **Ground rules.**
-- Test on a debug node before pushing.
-- Atomic commits, authored `ogkdmr <ogokdemir@uchicago.edu>`, with no co-author trailers.
-- Features go on branches; merge to `main` only after node validation.
-- Never use bare `git stash`: worktrees share the stash.
-- The debug queue allows one running and one queued job per user.
-- Compute nodes refuse SSH from login nodes. Use batch jobs (`scripts/pbs_*.sh`) or `qsub -I` inside `screen`.
+- Test on a debug node before merging.
+- Copilot speaks in two channels: inline comments and conversation comments from its cloud agent. Read both.
+- Atomic commits authored `ogkdmr <ogokdemir@uchicago.edu>`, with no co-author trailers.
+- Never use bare `git stash`.
+- The debug queue allows 1 running and 1 queued job.
+- Never edit a worktree that a queued or running job reads.
+- Lessons are in `tasks/lessons.md`, which is local.
 
 ## 2026-12-02: first deployment
 - **Downloaded** the MXFP4 checkpoint: 626 GB in 65 shards, about 2 min from a login node with `hf download --max-workers 16`. Sizes verified against the HF API.
