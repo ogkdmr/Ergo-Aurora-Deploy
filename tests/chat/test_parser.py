@@ -154,3 +154,16 @@ def test_text_lookalikes_are_not_control_tokens(ergo):
     reasoning, content, calls = _stream(parser, ergo, ids, request, ids_of(ergo, "\nAssistant", 0, 1))
     assert (reasoning, calls) == ("r", [])
     assert content == 'see <ctrl3>{"name":"get_weather","arguments":{}}<ctrl4>'
+
+
+@pytest.mark.parametrize(("parts", "content"), [
+    (["r", 2, "x", 3, "no name here", 4, 100], "x"),   # a call body the tool pass can't take
+    (["r", 2, "a", 0, "b", 4, 100], "ab"),             # stray <ctrl0> and <ctrl4>
+    (["r", 3, '{"name":"get_weather","arguments":{}}', 4, 2, "y", 100], "y"),   # call markup in reasoning
+])
+def test_registered_parsers_never_answer_with_control_token_text(ergo, parts, content):
+    """Non-streaming, the DelegatingParser answers with the reasoning pass's content when the tool pass finds no
+    call. That content used to keep the markup and stray control tokens as text (#20)."""
+    request = _request(tools=WEATHER)
+    reasoning, got, calls = _parse(_registered_parser(ergo, request), ergo, ids_of(ergo, *parts), request)
+    assert (got, calls) == (content, []) and "<ctrl" not in reasoning

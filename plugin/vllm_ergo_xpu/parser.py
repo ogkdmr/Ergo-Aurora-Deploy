@@ -8,15 +8,20 @@ An Ergo assistant turn, after the `<ctrl0><ctrl1>` opening of the prompt::
     ...reasoning...<ctrl2>content<ctrl3>{"name":"f","arguments":{...}}<ctrl4>
 
 Stray CONTROL tokens are dropped, and a `<ctrl1>` in content reopens reasoning.
+
+The server splits the work between two adapters of ErgoParser (vLLM's DelegatingParser): the reasoning adapter
+parses until reasoning ends, the tool adapter parses the rest. Both must give what ErgoParser alone gives, with no
+control-token text in any field (#20).
 """
 import functools
 import json
 from collections.abc import Sequence
 
-from vllm.parser.engine.adapters import make_adapters
+from vllm.parser.engine.adapters import ParserEngineReasoningAdapter, ParserEngineToolAdapter
 from vllm.parser.engine.events import EventType
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserState, Transition
+from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
 
 from .tokenizer import FUNCTION_END, FUNCTION_START, INTERACTION_START, REASONING_END, REASONING_START
 
@@ -65,6 +70,25 @@ def ergo_config() -> ParserEngineConfig:
     )
 
 
+class _ErgoStreamingEngine(StreamingParserEngine):
+    """vLLM's engine, except that `skip_tool_parsing` does not apply while reasoning.
+
+    The reasoning adapter parses with skip_tool_parsing on, so that tool markup in content reaches the tool adapter
+    as text. vLLM's engine also keeps it, and the tokens it would drop, as text in reasoning: `<ctrl3>`, `<ctrl4>`,
+    and `<ctrl100>` (flushed at the end of a turn that never closed reasoning) ended up in `reasoning` (#20). In
+    reasoning nothing is handed on, so the grammar applies as in ErgoParser alone: they are dropped.
+    """
+
+    def _on_terminal(self, terminal: str, value: str):
+        if not (self.skip_tool_parsing and self.state is ParserState.REASONING):
+            return super()._on_terminal(terminal, value)
+        self.skip_tool_parsing = False
+        try:
+            return super()._on_terminal(terminal, value)
+        finally:
+            self.skip_tool_parsing = True
+
+
 class ErgoParser(ParserEngine):
     def __init__(self, tokenizer, tools=None, **kwargs) -> None:
         kwargs.setdefault("parser_engine_config", ergo_config())
@@ -75,6 +99,9 @@ class ErgoParser(ParserEngine):
         thinking_off = chat_kwargs.get("enable_thinking", True) is False
         self._prompt_state: ParserState | None = ParserState.CONTENT if thinking_off else None
         super().__init__(tokenizer, tools, **kwargs)
+        # vLLM 0.26's ParserEngine has no hook for the engine class (main has `_streaming_engine_cls`). The subclass
+        # adds no state, so the engine is retyped in place, as vLLM's get_cached_tokenizer retypes tokenizers.
+        self._engine.__class__ = _ErgoStreamingEngine
 
     def adjust_initial_state_from_prompt(self, prompt_token_ids: Sequence[int]) -> None:
         """Start in content when the prompt tail closes reasoning (thinking off or a
@@ -98,8 +125,36 @@ class ErgoParser(ParserEngine):
         if state == ParserState.CONTENT:
             self._reasoning_ended = True
 
+    def reasoning_and_tool_pass_content(self, model_output: str) -> tuple[str | None, str | None]:
+        """The non-streaming reasoning pass of the server's DelegatingParser: this grammar's reasoning, and the
+        content for the tool pass, which is the content followed by each call as `<ctrl3>{body}<ctrl4>`.
+
+        vLLM's reasoning adapter parses with skip_tool_parsing, which keeps tool markup and dropped tokens as text,
+        and the DelegatingParser answers with that text whenever the tool pass finds no call: a stray `<ctrl4>` or
+        `<ctrl0>` reached `content` (#20). Here only the calls the tool pass will find again are written back, so
+        the content is clean either way. Like the tool pass, this reads text only: the DelegatingParser passes
+        neither of them the token ids.
+        """
+        reasoning, content, info = self._single_pass_parse(model_output, [])
+        found = {call.id for call in info.tool_calls}
+        calls = "".join(f"{FUNCTION_START}{slot.args}{FUNCTION_END}" for slot in self._tool_slots if slot.id in found)
+        return reasoning, (content or "") + calls or None
+
 
 # Registered as `ergo` reasoning and tool parsers by `register()`. No xgrammar structural tag
 # (`structural_tag_model`) is set: forced tool calls via the native format are not ported.
-ErgoParserReasoningAdapter, ErgoParserToolAdapter = make_adapters(ErgoParser)
+class ErgoParserReasoningAdapter(ParserEngineReasoningAdapter):
+    _parser_engine_cls = ErgoParser
+
+    def extract_reasoning(self, model_output, request):
+        return self._parser_engine.reasoning_and_tool_pass_content(model_output)
+
+
+class ErgoParserToolAdapter(ParserEngineToolAdapter):
+    _parser_engine_cls = ErgoParser
+
+
+# As vLLM's make_adapters does, so the serving layer finds the adapters.
+ErgoParser.reasoning_parser_cls = ErgoParserReasoningAdapter
+ErgoParser.tool_parser_cls = ErgoParserToolAdapter
 

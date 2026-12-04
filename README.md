@@ -338,9 +338,9 @@ PYTHONPATH=plugin python scripts/toolcall_probe.py classify raw.jsonl --json rep
   about 25 min: a 9–10 min cold start, at most 12 min of capture (up to 500 outputs per request), classification
   and the stop. The results go to `toolcall_classes.txt` and `toolcall_report.json`.
 - **Status:** Pending the node run. On CPU, the replay turns toy-027's 31-token output,
-  `<ctrl3>{"name":"Bash","arguments":<ctrl2>{...}}<ctrl4>`, into exactly the answer OpenClaude got. The strict
-  xfails in `tests/chat/test_toolcall_classify.py` describe parser bugs the probe found; the parser is unchanged
-  until the node data decides the fix.
+  `<ctrl3>{"name":"Bash","arguments":<ctrl2>{...}}<ctrl4>`, into exactly the answer OpenClaude got. The reasoning
+  adapter no longer leaves control-token text in `reasoning` or `content`; the strict xfails left in
+  `tests/chat/test_toolcall_classify.py` describe the parser bugs the probe found that are not fixed yet.
 
 **Validate a deployment unattended:**
 `qsub -A <project> -v VARIANTS="eager fp8kv",TESTS=1,AGENTS=1,ERGO_MAX_MODEL_LEN=131072 scripts/pbs_serve_probe.sh`
