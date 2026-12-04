@@ -338,7 +338,7 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
   - **The XPU `relu2_no_mul` maps NaN to 0** (`activation.cpp`: `f > 0 ? f : 0`), while the torch path's `relu2` propagates it. A NaN from GEMM1 can vanish at `moe.act`, which is why the two are checked separately.
   - **Async scheduling** (on in that job) copies logprobs to the host asynchronously. A NaN response that no report covers points past the logits.
 - **`scripts/nan_probe.py`** (stdlib):
-  - `run` sends the prompt set in passes `c<C>x<R>`: C requests in flight, R repetitions. Each request is quality_probe's: greedy, logprobs and top-5, its own `cache_salt`. It counts the NaN 400s per prompt, repetition and pass, and logs every request as a JSONL row with its start and end. `--deadline-s` stops new requests.
+  - `run` sends the prompt set in passes `c<C>x<R>`: C requests in flight, R repetitions. Each request is quality_probe's: greedy, logprobs and top-5, its own `cache_salt`. It counts the NaN 400s per prompt, repetition and pass (and a NaN logprob inside a 200 response, which `quality_probe.parse_choice` now rejects), and logs every request as a JSONL row with its start and end. `--deadline-s` stops new requests.
   - `reports` parses the server log's `ERGO_NAN` lines: workers with the checks on; each report's worker, layer, site, verdict and replay; sites by count; nondeterministic kernels by site. It also matches each NaN response with the reports logged while it ran.
 - **`pbs_serve_probe.sh`:** `nanhunt` = `nanhunt_triton` + `nanhunt_torch` (`ERGO_TRITON=0`).
   - Both servers run with `ERGO_NAN_CHECK=1`, `ERGO_NAN_REPLAY=${NANHUNT_REPLAY:-1}` and `ERGO_NAN_DUMP` in the variant's dir, at 131072 tokens like the failing server.
@@ -349,11 +349,11 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
   - Two servers: ~8 + 13 + 2 + 1.5 min each, about 50 min; still ≤ 55 with 10-minute starts.
   - Throughput with checks and replays is unknown; eager without checks did 9.4 tok/s per request. Whatever the deadline cuts is counted as skipped, and `NANHUNT_REPLAY=0` buys more requests.
 - **Caveat:** each check syncs, which changes timing. A race that needs host-device overlap could hide. If neither a NaN nor a replay mismatch shows, rerun the probe with the checks off, to see whether they hid it.
-- **Tests:** 42 new, all on CPU.
+- **Tests:** 43 new, all on CPU.
   - 24 for nan_check: switches, reports, repeats, skips, replays, dumps, the KV scan, and remap validation on a reference remap (segments shuffled; a duplicate, out-of-range, non-local, wrong-segment and miscounted row).
   - 9 run the instrumented `moe.py` and `model.py` with plain-torch stand-ins for remap, the grouped GEMM and `moe_gather`. With the flag off, the same kernel calls run and `torch.isfinite` is never called. Each of these is reported at the right layer and site: a NaN from GEMM2, a duplicate remap row, a one-off GEMM fault under replay, NaN router logits, a NaN q-norm weight, a NaN from attention, and a NaN residual.
-  - 7 for nan_probe, and 2 for the job: two servers with the right env, the NaN counted and matched, and the budget split.
-  - Login node: frameworks python 241 passed, 29 skipped (was 199/29); exaforge-env 130 passed, 16 skipped (was 121/14).
+  - 8 for nan_probe, and 2 for the job: two servers with the right env, the NaN counted and matched, and the budget split.
+  - Login node, on quality-probes e73e0ee: frameworks python 247 passed, 29 skipped (was 204/29); exaforge-env 136 passed, 16 skipped (was 126/14). Each commit passes ruff and its tests on its own.
 - **Run** from a checkout of `nan-hunt`: `qsub -A ModCon -v VARIANTS=nanhunt,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh`.
 - **Next:** read each variant's `nanhunt.txt`. What the first site would mean:
   - `moe.gemm1`/`moe.gemm2` with finite inputs and a disagreeing replay: the tile counter;
