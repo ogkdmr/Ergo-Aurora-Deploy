@@ -71,15 +71,17 @@ def comparable(result):
     return {"reasoning": reasoning, "content": content, "calls": calls}
 
 
-@pytest.mark.parametrize("promote", ["1", "0"], ids=["default", "promotion_off"])
+@pytest.mark.parametrize("env", [{}, {"ERGO_PARSER_PROMOTE_REASONING": "0"}, {"ERGO_PARSER_RECOVER": "1"}],
+                         ids=["default", "promotion_off", "recover"])
 @settings(max_examples=EXAMPLES, deadline=None, derandomize=True, database=None,
           suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture])
 @given(parts=PARTS, end=END, thinking=st.booleans(), data=st.data())
 @example(parts=["r", 2, "a", 1, "more", 2, "b"], end="<ctrl100>", thinking=True, data=None)   # 5 then 3 tokens
 @example(parts=[3, '"', '"', 4], end="<ctrl100>", thinking=False, data=None)   # a JSON string as the call body
 def test_any_split_parses_like_single_tokens_and_like_non_streaming(replayer, prompts, parts, end, thinking, data,
-                                                                    promote, monkeypatch):
-    monkeypatch.setenv("ERGO_PARSER_PROMOTE_REASONING", promote)   # the parsers read it when built, below
+                                                                    env, monkeypatch):
+    for name, value in env.items():   # the parsers read them when built, below
+        monkeypatch.setenv(name, value)
     tok = replayer.tok
     out = ids_of(tok, *parts) + {"<ctrl100>": [tok.control_ids["<ctrl100>"]], "<eos>": [tok.eos_token_id]}.get(end, [])
     if data is None:

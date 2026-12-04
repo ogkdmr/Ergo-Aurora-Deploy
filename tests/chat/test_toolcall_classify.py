@@ -126,11 +126,17 @@ def test_coalesced_deltas_parse_like_single_tokens(replayer, prompt, chunk):
     assert res[f"stream/{chunk}"] == res["stream"]
 
 
-@pytest.mark.xfail(strict=True, reason="#20 (toy-027): a call opened in reasoning keeps its head in reasoning "
-                   "and streams its tail as content once <ctrl2> arrives; recovery is undecided")
-def test_a_call_split_by_ctrl2_does_not_become_the_answer(replayer, prompt):
-    _, _, verdicts = classify(replayer, prompt, ids_of(replayer.tok, 3, HEAD, 2, TOY_027_ANSWER, 4, 100))
-    assert "call_in_content" not in verdicts["stream"] + verdicts["full"]
+@pytest.mark.parametrize("parts", [[3, HEAD, 2, TOY_027_ANSWER, 4, 100], ["Let me run it.", 3, CALL, 4, 100]],
+                         ids=["toy-027", "call_in_reasoning"])
+def test_a_call_split_by_ctrl2_does_not_become_the_answer(replayer, prompt, parts, monkeypatch):
+    """toy-027 (job 9159761): a call opened in reasoning kept its head in reasoning and streamed its tail as content
+    once <ctrl2> arrived. With ERGO_PARSER_RECOVER=1 the <ctrl3> ends reasoning and opens the call, and the <ctrl2>
+    inside its body is dropped: every path gets the call. Off by default, where CASES holds: no node output had this
+    shape (0 of 2,137, job 9160006)."""
+    monkeypatch.setenv("ERGO_PARSER_RECOVER", "1")
+    _, res, verdicts = classify(replayer, prompt, ids_of(replayer.tok, *parts), chunks=(1, 2, 3, 5, 8))
+    assert all(v == [] for v in verdicts.values()), verdicts
+    assert res["stream"]["calls"] == [{"name": "Bash", "arguments": json.dumps(json.loads(CALL)["arguments"])}]
 
 
 # ---- the whole probe: run against a stub server that answers with real ids, then classify ----

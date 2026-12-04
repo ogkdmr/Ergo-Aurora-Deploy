@@ -11,7 +11,7 @@ made the file with the parser before the fixes; rebuilding it to make this test 
 
 One fix does change three of these turns on purpose: those cut by max_tokens while reasoning never left reasoning,
 so they answer with their reasoning (ERGO_PARSER_PROMOTE_REASONING, on by default). With it off, every turn parses as
-pinned.
+pinned; ERGO_PARSER_RECOVER=1 changes none.
 """
 import importlib.util
 import json
@@ -160,10 +160,12 @@ def promoted(turn):
                    "calls": r["calls"]} for path, r in turn["results"].items()}
 
 
-@pytest.mark.parametrize("promote", ["0", "1"], ids=["promotion_off", "default"])
+@pytest.mark.parametrize("promote, recover", [("0", "0"), ("1", "0"), ("1", "1")],
+                         ids=["promotion_off", "default", "recover"])
 @pytest.mark.parametrize("turn", GOLDEN_TURNS, ids=[t["id"] for t in GOLDEN_TURNS])
-def test_well_formed_turns_parse_as_before_the_fixes(replayer, turn, promote, monkeypatch):
+def test_well_formed_turns_parse_as_before_the_fixes(replayer, turn, promote, recover, monkeypatch):
     monkeypatch.setenv("ERGO_PARSER_PROMOTE_REASONING", promote)
+    monkeypatch.setenv("ERGO_PARSER_RECOVER", recover)
     out, results = replay(replayer, turn)
     assert out == turn["ids"]   # same tokenizer, same output
     assert results == (turn["results"] if promote == "0" else promoted(turn))

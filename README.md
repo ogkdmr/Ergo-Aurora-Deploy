@@ -284,7 +284,9 @@ A turn that never closes its reasoning block answers with that text: Ergo someti
 from `reasoning_content` to `content`; a stream has already sent it as reasoning, so it sends it again as content at
 the end. A turn whose reasoning holds a call's `<ctrl3>`/`<ctrl4>` stays reasoning, so that the call's JSON never
 becomes the answer. `ERGO_PARSER_PROMOTE_REASONING=0` keeps every such turn reasoning only, as upstream vLLM's parsers
-do.
+do. `ERGO_PARSER_RECOVER=1` (off by default) parses a call the model opens while still reasoning, toy-027's
+`<ctrl3>{"name":...,"arguments":<ctrl2>{...}}<ctrl4>`: the `<ctrl3>` ends reasoning and opens the call, and control
+tokens inside a call body are dropped. No output of job 9160006 had that shape (0 of 2,137).
 Startup takes about 9.5 min cold and 2.5–4 min warm; `/health` reports readiness.
 
 **Compatibility, verified on a node** (jobs 9158521, 9158615, 9158755; `scripts/probe_api.py`, ExaForge `vllm_probe.py smoke`):
@@ -344,11 +346,18 @@ PYTHONPATH=plugin python scripts/toolcall_probe.py classify raw.jsonl --json rep
 - **Node run:** `qsub -A <project> -v VARIANTS=toolcall,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh` should take
   about 25 min: a 9–10 min cold start, at most 12 min of capture (up to 500 outputs per request), classification
   and the stop. The results go to `toolcall_classes.txt` and `toolcall_report.json`.
-- **Status:** Pending the node run. On CPU, the replay turns toy-027's 31-token output,
-  `<ctrl3>{"name":"Bash","arguments":<ctrl2>{...}}<ctrl4>`, into exactly the answer OpenClaude got. The reasoning
-  adapter no longer leaves control-token text in `reasoning` or `content`, and any split of an output into deltas
-  parses as one token per delta does (`tests/chat/test_parser_splits.py`); the strict xfail left in
-  `tests/chat/test_toolcall_classify.py` describes the parser bug the probe found that is not fixed yet.
+- **Status:** job 9160006 sampled 2,137 outputs, about 356 per request. Calls (1,007) and answers (1,123) parsed
+  on every path. The losses were the malformed outputs:
+  - 5 turns that never closed reasoning, 1.4% of Codex's answer turns. They now answer with that text (see Serving
+    agents).
+  - one call without `<ctrl3>` and without its name;
+  - one call whose body is missing a quote.
+  - No output had toy-027's shape. On CPU the replay turns toy-027's 31-token output into exactly the answer
+    OpenClaude got; with `ERGO_PARSER_RECOVER=1` it becomes its call.
+
+  The parser bugs the probe found are fixed and tested in `tests/chat/`: `test_toolcall_classify.py`,
+  `test_parser_splits.py` (any split into deltas parses as one token per delta, and as non-streaming) and
+  `test_parser_golden.py` (well-formed turns parse as before).
 
 **Validate a deployment unattended:**
 `qsub -A <project> -v VARIANTS="eager fp8kv",TESTS=1,AGENTS=1,ERGO_MAX_MODEL_LEN=131072 scripts/pbs_serve_probe.sh`

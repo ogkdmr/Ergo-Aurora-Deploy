@@ -9,7 +9,9 @@ An Ergo assistant turn, after the `<ctrl0><ctrl1>` opening of the prompt::
 
 Stray CONTROL tokens are dropped, and a `<ctrl1>` in content reopens reasoning. A turn that never leaves reasoning
 (no `<ctrl2>`: the model wrote its answer without closing the reasoning block) answers with that text, unless it
-holds a call's `<ctrl3>`/`<ctrl4>` or ERGO_PARSER_PROMOTE_REASONING=0.
+holds a call's `<ctrl3>`/`<ctrl4>` or ERGO_PARSER_PROMOTE_REASONING=0. With ERGO_PARSER_RECOVER=1, a `<ctrl3>` while
+reasoning ends reasoning and opens the call, and control tokens inside a call body are dropped (toy-027's `<ctrl2>`
+after `"arguments":`).
 
 The server splits the work between two adapters of ErgoParser (vLLM's DelegatingParser): the reasoning adapter
 parses until reasoning ends, the tool adapter parses the rest. Both must give what ErgoParser alone gives, with no
@@ -29,7 +31,7 @@ from vllm.parser.engine.incremental_lexer import CONTENT_TERMINAL, IncrementalLe
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserState, Transition
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
-from vllm.parser.engine.token_id_scanner import TokenIDScanner
+from vllm.parser.engine.token_id_scanner import PreLexedTerminal, TokenIDScanner
 
 from .tokenizer import FUNCTION_END, FUNCTION_START, INTERACTION_START, REASONING_END, REASONING_START
 
@@ -64,26 +66,31 @@ def _drop(state: ParserState) -> Transition:
 
 
 @functools.cache
-def ergo_config() -> ParserEngineConfig:
+def ergo_config(recover: bool = False) -> ParserEngineConfig:
     reasoning, content, args = ParserState.REASONING, ParserState.CONTENT, ParserState.TOOL_ARGS
     terminals = {"THINK_START": REASONING_START, "THINK_END": REASONING_END,
                  "TOOL_START": FUNCTION_START, "TOOL_END": FUNCTION_END}
+    transitions = {
+        (reasoning, "THINK_END"): Transition(content, (EventType.REASONING_END,)),
+        (reasoning, "THINK_START"): _drop(reasoning),
+        (reasoning, "TOOL_START"): _drop(reasoning),
+        (reasoning, "TOOL_END"): _drop(reasoning),
+        (content, "THINK_START"): Transition(reasoning, ()),
+        (content, "THINK_END"): _drop(content),
+        (content, "TOOL_START"): Transition(args, (EventType.TOOL_CALL_START,)),
+        (content, "TOOL_END"): _drop(content),
+        (args, "TOOL_END"): Transition(content, (EventType.TOOL_CALL_END,)),
+    }
+    if recover:   # ERGO_PARSER_RECOVER=1, for job 9159761's toy-027: <ctrl3>{"name":"Bash","arguments":<ctrl2>{...}}<ctrl4>
+        transitions[(reasoning, "TOOL_START")] = Transition(args, (EventType.REASONING_END, EventType.TOOL_CALL_START))
+        for terminal in ("THINK_START", "THINK_END", "TOOL_START"):
+            transitions[(args, terminal)] = _drop(args)   # was text in the arguments
     return ParserEngineConfig(
         name="ergo",
         initial_state=reasoning,
         terminals=terminals,
         token_id_terminals=terminals,
-        transitions={
-            (reasoning, "THINK_END"): Transition(content, (EventType.REASONING_END,)),
-            (reasoning, "THINK_START"): _drop(reasoning),
-            (reasoning, "TOOL_START"): _drop(reasoning),
-            (reasoning, "TOOL_END"): _drop(reasoning),
-            (content, "THINK_START"): Transition(reasoning, ()),
-            (content, "THINK_END"): _drop(content),
-            (content, "TOOL_START"): Transition(args, (EventType.TOOL_CALL_START,)),
-            (content, "TOOL_END"): _drop(content),
-            (args, "TOOL_END"): Transition(content, (EventType.TOOL_CALL_END,)),
-        },
+        transitions=transitions,
         arg_converter=_ergo_arg_converter,
         stream_arg_deltas=False,
         tool_args_json=True,
@@ -144,12 +151,23 @@ class _ErgoStreamingEngine(StreamingParserEngine):
             return super()._process_scanner_items(items)
         events: list[SemanticEvent] = []
         for i, item in enumerate(items):
+            if self.state is ParserState.REASONING and self._opens_call(item):
+                # ERGO_PARSER_RECOVER: this <ctrl3> ends reasoning, and the call is the tool adapter's to parse.
+                events.extend(self._process_lex_tokens(self._lexer.flush()))
+                events.append(SemanticEvent(EventType.REASONING_END, tool_index=self.tool_index))
+                self.state, self.reasoning_only = ParserState.CONTENT, False
             if self.state is not ParserState.REASONING:   # the rest is the tool adapter's
                 if text := "".join(rest.text for rest in items[i:]):
                     events.append(SemanticEvent(EventType.TEXT_CHUNK, value=text, tool_index=self.tool_index))
                 break
             events.extend(super()._process_scanner_items([item]))
         return events
+
+    def _opens_call(self, item) -> bool:
+        if not isinstance(item, PreLexedTerminal):
+            return False
+        transition = self.config.transitions.get((ParserState.REASONING, item.terminal))
+        return transition is not None and transition.next_state in self._TOOL_STATES
 
 
 # tokenizer -> {id(config): (config, prototype engine)}
@@ -175,7 +193,8 @@ class _WithoutSpecialTokens:
 
 class ErgoParser(ParserEngine):
     def __init__(self, tokenizer, tools=None, **kwargs) -> None:
-        kwargs.setdefault("parser_engine_config", ergo_config())
+        self._recover = os.environ.get("ERGO_PARSER_RECOVER", "0") == "1"
+        kwargs.setdefault("parser_engine_config", ergo_config(self._recover))
         # The server's non-streaming path calls parse() without the prompt, so learn
         # "thinking off" (prompt ends in <ctrl2>: output starts as content) from the
         # request's chat_template_kwargs, as vLLM's gemma4/nemotron_v3 parsers do.
@@ -222,12 +241,16 @@ class ErgoParser(ParserEngine):
                                                    current_token_ids, delta_token_ids)
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
-        """The ids after the first `<ctrl2>`, where the streaming reasoning pass hands the turn on. vLLM's default
-        takes them after the last one, which drops whatever a `<ctrl1>` reopened in between."""
+        """The ids after the first `<ctrl2>`, where the streaming reasoning pass hands the turn on (with
+        ERGO_PARSER_RECOVER, from a `<ctrl3>` before it on). vLLM's default takes them after the last `<ctrl2>`,
+        which drops whatever a `<ctrl1>` reopened in between."""
         end = self._reasoning_end_token_id
+        call = self.vocab[FUNCTION_START] if self._recover else None
         for i, token_id in enumerate(input_ids):
             if token_id == end:
                 return input_ids[i + 1:]
+            if token_id == call:
+                return input_ids[i:]
         return input_ids
 
     _TOOL_EVENTS = frozenset({EventType.TOOL_CALL_START, EventType.TOOL_NAME, EventType.ARG_VALUE_CHUNK,

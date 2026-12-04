@@ -258,3 +258,16 @@ def test_a_call_written_while_reasoning_is_not_promoted(ergo, markup):
     request = _request(tools=WEATHER)
     assert _stream(_registered_parser(ergo, request), ergo, ids, request, prompt) == ("Let me check." + call, "", [])
     assert _parse(_registered_parser(ergo, request), ergo, ids, request) == ("Let me check." + call, None, [])
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_recovery_drops_control_tokens_inside_a_call_body(ergo, streaming, monkeypatch):
+    """With ERGO_PARSER_RECOVER=1, as toy-027's <ctrl2> after `"arguments":`. Off by default, where such a token is
+    argument text, and the body is not JSON."""
+    monkeypatch.setenv("ERGO_PARSER_RECOVER", "1")
+    request = _request(tools=WEATHER)
+    ids = ids_of(ergo, "r", 2, "ok", 3, '{"name":"get_weather",', 1, '"arguments":', 2, '{"city":"Paris"}}', 4, 100)
+    parser = _registered_parser(ergo, request)
+    got = (_stream(parser, ergo, ids, request, ids_of(ergo, "\nAssistant", 0, 1)) if streaming
+           else _parse(parser, ergo, ids, request))
+    assert got == ("r", "ok", [{"name": "get_weather", "arguments": json.dumps({"city": "Paris"})}])
