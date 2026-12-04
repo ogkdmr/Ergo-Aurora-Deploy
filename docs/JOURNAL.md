@@ -194,3 +194,29 @@ plugin, kernels and serving recipe.
 - **Earlier single-request numbers were slightly pessimistic** (5.4% and 3.0% per context → about 18 and 33).
 - **Speed:** 16 × (60K prefill + 2048 decode) took 911 s in BF16 and 980 s in FP8, so FP8 KV is slightly slower. A speed and quality comparison is still pending (#17, #6).
 - **For swarm sizing (ExaForge #22):** with FP8 KV, a single node keeps about 40 agents' 60K contexts resident. Re-prefilling an evicted context costs about 18 s.
+
+## 2026-12-04: the installed plugin served on a node (job 9159197); review fixes for PR #18
+- **Node validation of the package passed.** In job 9159197 (variant `installed` of `pbs_serve_probe.sh`, at 523523d), `vllm serve` ran as `~/.venvs/ergo-plugin/bin/python -m vllm.entrypoints.cli.main serve`, with the package pip-installed and no `PYTHONPATH`:
+  - healthy after 410 s;
+  - all 14 processes (API server, engine core, 12 workers) logged `vllm-ergo-xpu 0.2.0 registered`;
+  - all 12 `probe_api` checks and ExaForge's smoke passed.
+
+  That meets #14's acceptance: in an env with only a pip install, `vllm serve` picks up Ergo.
+- **Three Copilot reviews; 13 fixes, one commit each** (table in the PR):
+  - **Installed mode is now verified, not assumed.** `scripts/check_plugin.py --installed` resolves symlinks. The imported package and the distribution that provides the entry point must sit in the chosen python's own site-packages, and that distribution's RECORD must list the imported file. Then it runs vLLM's plugin loader. `serve_ergo.sh` refuses to start otherwise. The old string comparison accepted a `.pth` file pointing at a symlink to `plugin/` (reproduced).
+  - **PYTHONPATH and launchers.** `node_env.sh` drops only the PYTHONPATH entries that resolve to this checkout's `plugin/`. `node.sh` runs `ERGO_PYTHON`, and the PBS pytest step no longer inherits installed mode.
+  - **The job's exit status means something.** `pbs_serve_probe.sh` exits 1 when the tests, a server, `probe_api` or the smoke test failed in any variant, and it refuses a server on its port that is not in the session it started. Before, a dead server still ended in `JOB DONE` with exit 0.
+  - **Smaller fixes:**
+    - `pytest tests/chat` without vLLM reports skips instead of a traceback;
+    - the version warning comes before any vLLM API import;
+    - the tests pin the vLLM versions they assume;
+    - `bench.py` records the plugin's path, distribution, revision and source;
+    - the README states the setuptools >= 77 prerequisite and the new preflight.
+- **Learned:**
+  - A path string is not provenance. Resolve symlinks, and tie the entry point's distribution to the imported file through its RECORD.
+  - pytest loads a directory's conftest at startup when that directory is named on the command line, so a skip raised there crashes. When every selected module skips at import, pytest exits 5 (no tests collected), not 0.
+  - The job tests run `pbs_serve_probe.sh` on a login node with stub servers. `pkill` must be stubbed there: the job's straggler sweep matches this user's real vLLM processes.
+- **Tests:** login node 121 passed, 29 skipped (99 / 29 before these fixes). CI on a GitHub runner: lint clean, 38 passed and 23 skipped; the installed-mode and job tests need the Aurora module environment.
+- **Next:**
+  - Run the `installed` variant once at HEAD. The new preflight and the job's exit-status and port-ownership checks (which use `ss` on the node) have run only on a login node.
+  - Then move Aegis's Ergo config to the installed package: install it into the conda pack, or keep `PYTHONPATH` on a snapshot in module mode. ExaForge's config test changes with it.
