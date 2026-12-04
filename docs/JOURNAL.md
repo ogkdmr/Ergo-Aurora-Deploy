@@ -298,3 +298,43 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
   - The rerun on the same server passed both, and the FP8 server had none.
   - Not deterministic, so it is being hunted with opt-in finite checks (branch `nan-hunt`). The job's exit 1 comes from those two errors.
 - **Issue comments:** #7, #17 and #6.
+
+## 2026-12-04: the agent-workload benchmark (#15, #16; branch `agent-bench`)
+- **Why:** no measurement looks like the swarm.
+  - `bench.py` and ExaForge's `vllm_probe bench` send short one-shot prompts, and `kv_probe.py` fills the pool with one-shot 60K prompts.
+  - Unknown so far: per-turn latency while contexts grow; how often an idle session keeps its prefix; where preemption starts; and #16's question, whether PP=6's longer pipeline costs per-token latency.
+- **`scripts/agent_bench.py`** (stdlib): levels of S concurrent sessions (default 8/16/32/64), each a coding agent's multi-turn conversation of streamed chat completions with tools.
+  - Turn 1: a system prompt, nine tool schemas and a first user message (environment, AGENTS.md, task), ~4K tokens.
+  - Each turn appends the reply and ~2K tokens of tool output (±50%, shaped by tool: numbered files, grep matches, pytest logs, diffs), then idles 2–10 s.
+  - Sessions end after 24 turns (~60K) or before `max_model_len`; the slot then starts a new session, so a level holds S sessions throughout.
+  - Several endpoints: slot *i* keeps endpoint *i* mod *n*.
+- **Design choices:**
+  - *Distinct prefixes and a `cache_salt` per session*, with a nonce per run. No session reads another's KV, and neither a rerun nor the next level hits an earlier one's cache. Real sessions of one harness do share a system prompt (`--shared-system` gives that); distinct is the worst case for capacity.
+  - *Reasoning stays in the history,* since vLLM's `/v1/messages` maps Claude Code's thinking blocks to `reasoning`. Each prompt then extends the last one through the previous reply, so a turn can hit the cache end to end. `--history-reasoning drop` models the chat-completions harnesses that drop it.
+  - *Thinking on, `max_tokens` 256 + 1024:* the reply keeps its 256 tokens. Turns cut inside reasoning are counted as `starved`.
+  - *Tokens counted by the stream's continuous usage stats.* A busy server merges deltas (#20), so counting chunks would be wrong. Decode tok/s is (completion − tokens in the first text chunk) / (last chunk − TTFT); the reasoning/reply split comes from the same running count.
+  - *Eviction from cached tokens, not KV usage.* vLLM's `kv_cache_usage_perc` counts only running requests' blocks (`BlockPool.get_usage`): an idle session's cached prefix sits in the free queue until evicted, so usage never shows that pressure.
+    - **lost** counts turns whose `cached_tokens` fell below half the session's previous prompt.
+    - The `/metrics` hit rate (`prefix_cache_hits_total / queries_total`) covers new requests only, so it measures exactly that.
+    - This matters for ExaForge #22, whose live signal pauses admission on usage and preemptions: idle-session eviction triggers neither.
+  - *Hard budget per level:* a 60 s warmup with staggered starts; no new turn in the last 120 s; at 540 s, requests in flight are cut by shutting their sockets, so vLLM aborts them. `http.client` drops `conn.sock` once a response will close the connection, so the level keeps its own reference (found by the cut test).
+  - *Prompt sizes:* the generators' characters per token were measured with Ergo's tokenizer, per kind of text: code 2.73, pytest logs 4.30, tools JSON 4.61. The first prompt lands within 2% of its target, and each tool's output within 6% (checked by a real-tokenizer test).
+- **Server flags for the 1-node variants:** `--enable-prompt-tokens-details` (per-turn cached tokens) and `--enable-per-request-metrics` (queue and prefill times), both in vLLM 0.26. They add response fields and change no scheduling. Aegis's 2-node config lacks them, so there the `/metrics` hit rate stands in, and **lost** and queue time read `-`.
+- **Jobs:**
+  - `pbs_serve_probe.sh` variants `agent_bench` and `agent_bench_fp8`: eager, `ERGO_MAX_MODEL_LEN` 131072, `max-num-seqs` 64 and 2048 batched tokens, matching the 2-node config. Knobs: `AGENT_LEVELS` (space separated), `AGENT_BUDGET`, `AGENT_SEED` (default 1), `AGENT_ARGS`.
+  - `pbs_aegis_validate.sh BENCH=1`: the same bench on the first endpoint after the probes.
+    - This branch has it on the pre-#19 script, so the 2-node run can be submitted from here.
+    - The same block on top of PR #19 is `07d7956` on the local branch `aegis-scale-bench` (aegis-scale + 1). There it counts as a failed check.
+    - Both were stub-tested on a login node: a stub `aegis` "launching" the fake Ergo, stub probes and pkill. Note that #19's version needs `PBS_NODEFILE` set: an unset one makes `sort -u` read stdin.
+- **Budgets:**
+  - *1 node:* cold start ~8 min, then 4 × 540 s plus settling, ~47 min with `TESTS=0,AGENTS=0`. BF16 and FP8 take one job each.
+  - *2 nodes:* PR #8's 8-stream staging (`PYTHONPATH=~/wt/aegis-stage-par2/src`, its `ergo_2node.yaml`) is healthy in ~5 min, ~45 min in all. The single-stream config took 1209 s to launch (job 9159396), so it needs `AGENT_BUDGET=420`.
+- **What to expect (to verify):** at ~11 tok/s single-stream and ~4.8 at 64 concurrent, a turn of ~400 generated tokens takes 40–90 s against 2–10 s gaps.
+  - So sessions are busy most of the time: the swarm is decode-bound unless its tools run long, and above S = 64 (`max_num_seqs`) turns queue.
+  - In 9 min contexts reach ~20–40K, so the default levels sit below one node's BF16 knee (~1.27M tokens); S = 64 at ~20K mean context is the closest.
+  - `AGENT_LEVELS="16 32",AGENT_BUDGET=1200,AGENT_ARGS="--tool-tokens 6000"` brackets the knee in one job. At 16 sessions, ~45 s turns and 6.4K tokens per turn, contexts reach the 131072 cap (then restart), averaging ~65K, ~1.0M resident. At 32, ~60 s turns average ~55K, ~1.8M.
+- **Tests:** 32 new.
+  - 30 in `tests/test_agent_bench.py`, against a fake streaming vLLM with a prefix cache per salt: growth turn by turn, distinct prefixes, stickiness, the metrics math, the cut and the drain, errors, exit codes, and sizes under the real tokenizer.
+  - 2 job tests: both variants end to end, and a failing bench.
+  - CPU suite: 157 passed, 15 skipped (126 and 14 before).
+- **Next:** the 1-node BF16 and FP8 runs and the 2-node run. Then the table of agents per endpoint by context length (#15's acceptance), the 1-node vs 2-node decision (#16), and the admission limits for ExaForge #22.
