@@ -100,3 +100,32 @@ def test_requires_exactly_one_entry_point_and_an_importable_package(tmp_path):
     plugin(other)
     assert any("2 ergo_xpu entry points" in p for p in problems(init, entry_points(site) + entry_points(other), site))
     assert problems(None, entry_points(site), site) == ["vllm_ergo_xpu is not importable"]
+
+
+def test_provenance_names_the_code_this_python_imports():
+    """What bench.py records: from a checkout, its git revision; installed, the distribution and its source."""
+    import subprocess
+
+    import vllm_ergo_xpu
+
+    info = check_plugin.plugin_provenance()
+    init = Path(vllm_ergo_xpu.__file__).resolve()
+    assert (info["version"], info["path"]) == (vllm_ergo_xpu.__version__, str(init.parent))
+    repo = Path(__file__).resolve().parents[1]
+    if init.parent.parent == repo / "plugin":  # PYTHONPATH=plugin: no installed distribution
+        assert info["distribution"] is None
+        assert info["revision"] == subprocess.check_output(
+            ["git", "-C", str(repo), "describe", "--always", "--dirty"], text=True).strip()
+    else:  # installed (CI): the distribution whose RECORD lists the imported code
+        assert info["distribution"] == str(init.parent.parent)
+        assert (info["source"] or "").startswith("file://")
+
+
+def test_provenance_reads_the_commit_pip_recorded_for_a_git_install(tmp_path):
+    plugin(tmp_path)
+    info = tmp_path / "vllm_ergo_xpu-0.2.0.dist-info"
+    (info / "direct_url.json").write_text(
+        '{"url": "https://github.com/ogkdmr/Ergo-Aurora-Deploy", "vcs_info": {"vcs": "git", "commit_id": "abc123"}}')
+    pip = check_plugin.direct_url(PathDistribution(info))
+    assert pip["vcs_info"]["commit_id"] == "abc123"
+    assert check_plugin.git_revision(tmp_path) is None  # not a checkout of this repo

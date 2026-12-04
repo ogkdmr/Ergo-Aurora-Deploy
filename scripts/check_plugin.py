@@ -20,7 +20,9 @@ Exits 1 on any failure.
 import argparse
 import importlib.metadata
 import importlib.util
+import json
 import os
+import subprocess
 import sys
 import sysconfig
 from pathlib import Path
@@ -61,6 +63,44 @@ def provenance_problems(origin: str | None, eps: list, sites: set[Path]) -> list
               or Path(ep.dist.locate_file(INIT)).resolve() != init):
             problems.append(f"{label} provides the entry point, but its RECORD does not list {init}")
     return problems
+
+
+def git_revision(directory: Path) -> str | None:
+    """`git describe --always --dirty` if `directory` is the plugin/ of a git checkout of this repo."""
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(directory), *args], text=True,
+                                       stderr=subprocess.DEVNULL).strip()
+    try:
+        if Path(git("rev-parse", "--show-toplevel")).resolve() / "plugin" != directory.resolve():
+            return None  # e.g. a venv's site-packages that happens to sit inside some repository
+        return git("describe", "--always", "--dirty")
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def direct_url(dist) -> dict:
+    """What pip recorded about where it installed `dist` from (PEP 610 direct_url.json), or {}."""
+    try:
+        return json.loads(dist.read_text("direct_url.json") or "{}")
+    except ValueError:
+        return {}
+
+
+def plugin_provenance() -> dict:
+    """Which plugin code this python imports: its version and real directory, the distribution whose
+    RECORD lists that code (None for the checkout's hand-written metadata), a revision when one is known
+    (the git commit of a checkout's plugin/, else the commit pip recorded for a VCS install), and the
+    URL pip installed it from."""
+    import vllm_ergo_xpu
+
+    init = Path(vllm_ergo_xpu.__file__).resolve()
+    dist = next((d for d in importlib.metadata.distributions(name="vllm-ergo-xpu")
+                 if INIT in {str(f) for f in d.files or ()} and Path(d.locate_file(INIT)).resolve() == init), None)
+    pip = direct_url(dist) if dist else {}
+    return {"version": vllm_ergo_xpu.__version__, "path": str(init.parent),
+            "distribution": str(Path(dist.locate_file("")).resolve()) if dist else None,
+            "revision": git_revision(init.parent.parent) or pip.get("vcs_info", {}).get("commit_id"),
+            "source": pip.get("url")}
 
 
 def registration_problems() -> list[str]:

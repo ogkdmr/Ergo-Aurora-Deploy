@@ -5,6 +5,7 @@ only skipped *prepending* the checkout, so Python still imported it and the `ins
 probe could pass even if the selected env lacked the plugin. Needs the Aurora login
 environment (the scripts `module load frameworks`); skipped elsewhere. The plugin-related
 variables are set explicitly in every test, never inherited from the caller."""
+import json
 import os
 import shutil
 import subprocess
@@ -112,3 +113,14 @@ def test_check_accepts_the_plugin_installed_in_the_env(installed_python):
     assert r.returncode == 0, r.stdout + r.stderr
     assert "OK vLLM" in r.stdout and "installed in this environment" in r.stdout
     assert str(Path(installed_python).parents[1]) in r.stdout  # provenance line: the venv's site-packages
+
+
+def test_provenance_of_the_installed_plugin(installed_python):
+    """bench.py's record for an installed plugin: the venv's distribution and the source it came from."""
+    r = _zsh(f"cd {REPO}/scripts; {installed_python} -c "
+             "'import json; from check_plugin import plugin_provenance; print(json.dumps(plugin_provenance()))'")
+    info = json.loads(r.stdout.strip().splitlines()[-1])
+    site = next((Path(installed_python).parents[1] / "lib").glob("python3*/site-packages"))
+    assert info["path"] == str(site / "vllm_ergo_xpu") and info["distribution"] == str(site)
+    assert info["source"].startswith("file://") and info["source"].endswith("/src")
+    assert info["revision"] is None  # a plain directory install: pip records no commit
