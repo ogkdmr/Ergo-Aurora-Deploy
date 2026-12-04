@@ -373,15 +373,20 @@ chat completions with tools:
   another; within a session, each prompt extends the last.
 - **Sessions end** after 24 turns (`--turns`; contexts reach ~60K) or before they would pass `max_model_len`, and the
   slot starts a new session. Given several endpoints, slot *i* sticks to endpoint *i* mod *n*.
-- **Thinking is on**, with `max_tokens` 256 + 1024 (`--max-tokens`, `--reasoning-tokens`) so that reasoning cannot
-  starve the reply. Sampling is Ergo's `generation_config` (temperature 1.0, top_p 0.99).
+- **Thinking is on**, with `max_tokens` 256 + 1024 (`--max-tokens`, `--reasoning-tokens`): room for the reply after
+  the reasoning. Nothing reserves it, so turns that spend it all on reasoning are counted as starved. Sampling is
+  Ergo's `generation_config` (temperature 1.0, top_p 0.99).
 
-A level lasts `--budget` 540 s. Its first 60 s are a warmup (staggered starts, not measured); no turn starts in the
-last 120 s; turns still running at the budget are cut. Per level, in a table and in JSONL (`--out`):
-- turns measured, errors and cuts; aggregate tok/s;
+A level lasts `--budget` 540 s, and turns keep starting until its end, so the load stays steady. Turns that start in
+the first 60 s (`--warmup`, with staggered starts) or the last 120 s (`--grace`) are not measured; the grace gives the
+measured turns time to finish. At the budget, requests in flight are cut. A measured turn cut there is censored: its
+TTFT and its decode speed so far count, its length does not. Per level, in a table and in JSONL (`--out`):
+- turns measured, censored (cut) and failed; aggregate tok/s by the client and by the server's own counter;
 - TTFT p50/p90/p99 and the server's queue-time p90; decode tok/s p50/p10, from the stream's continuous usage stats;
-- context mean and max; the prefix-cache hit rate from `/metrics`, and **lost**: turns whose cached tokens fell below
-  half the session's previous prompt, i.e. its KV was evicted while it idled;
+- context mean and max; **hit%**, cached prompt tokens over prompt tokens from `/metrics`
+  (`vllm:prompt_tokens_cached_total`, counted once per request; vLLM's prefix-cache lookup counters count a request
+  again at every step it waits for KV space, so their ratio stays in the JSON only); and **lost**: turns whose cached
+  tokens fell below half the session's previous prompt, i.e. its KV was evicted while it idled;
 - peak KV usage, running requests (mean, peak), waiting requests (peak) and preemptions;
 - reasoning vs reply tokens per turn, the share of turns with a tool call, and starved turns (cut at `max_tokens`
   before any reply).
