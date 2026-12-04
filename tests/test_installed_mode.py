@@ -80,20 +80,34 @@ def test_checkout_mode_still_prepends_the_plugin():
     assert pp[0] == f"{REPO}/plugin"
 
 
-def test_node_sh_runs_ergo_python_when_set(plugin_less_python, tmp_path):
+def test_node_sh_runs_ergo_python_when_set(installed_python, tmp_path):
     script = f"{REPO}/scripts/node.sh {tmp_path}/log -c 'import sys; print(sys.executable)'"
-    _zsh(script, ERGO_PYTHON=plugin_less_python)
-    assert (tmp_path / "log").read_text().splitlines() == [plugin_less_python, "### EXIT 0"]
+    _zsh(script, ERGO_PYTHON=installed_python)
+    assert (tmp_path / "log").read_text().splitlines()[-2:] == [installed_python, "### EXIT 0"]
     _zsh(script)
     assert "/frameworks/" in (tmp_path / "log").read_text()
 
 
-def test_node_sh_drops_a_relative_pythonpath_entry_to_the_checkout(plugin_less_python, tmp_path):
+def test_node_sh_refuses_installed_mode_when_the_preflight_fails(installed_python, tmp_path):
+    """Copilot: node.sh kept other PYTHONPATH entries but, unlike serve_ergo.sh, ran no preflight, so
+    another checkout there ran instead of the env's plugin. Nothing may run then."""
+    other = tmp_path / "other" / "plugin"
+    shutil.copytree(REPO / "plugin", other, ignore=shutil.ignore_patterns("__pycache__"))
+    marker = tmp_path / "ran"
+    _zsh(f"{REPO}/scripts/node.sh {tmp_path}/log -c 'open(\"{marker}\", \"w\")'",
+         ERGO_PYTHON=installed_python, PYTHONPATH=str(other))
+    log = (tmp_path / "log").read_text()
+    assert f"FAIL vllm_ergo_xpu imports from {other.resolve() / 'vllm_ergo_xpu'}," in log
+    assert log.splitlines()[-1].startswith("### EXIT 1") and not marker.exists()
+
+
+def test_node_sh_drops_a_relative_pythonpath_entry_to_the_checkout(installed_python, tmp_path):
     """Copilot: run from another directory with PYTHONPATH=plugin, node.sh filtered the entry as <cwd>/plugin
     but then ran python in the repo, where it means the checkout. The log path stays the caller's."""
-    _zsh(f"{REPO}/scripts/node.sh log -c 'import importlib.util; print(importlib.util.find_spec(\"vllm_ergo_xpu\"))'",
-         cwd=tmp_path, ERGO_PYTHON=plugin_less_python, PYTHONPATH="plugin")
-    assert (tmp_path / "log").read_text().splitlines() == ["None", "### EXIT 0"]
+    _zsh(f"{REPO}/scripts/node.sh log -c 'import vllm_ergo_xpu; print(vllm_ergo_xpu.__file__)'",
+         cwd=tmp_path, ERGO_PYTHON=installed_python, PYTHONPATH="plugin")
+    imported, exit_line = (tmp_path / "log").read_text().splitlines()[-2:]
+    assert imported.startswith(str(Path(installed_python).parents[1])) and exit_line == "### EXIT 0"
 
 
 def _serve(python, **env):
