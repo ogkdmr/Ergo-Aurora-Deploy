@@ -19,7 +19,18 @@ else
 fi
 # ERGO_PYTHON: serve with that interpreter (a pip-installed plugin); the frameworks `vllm`
 # script is tied to the frameworks python and would not see a venv-installed plugin.
-if [[ -n $ERGO_PYTHON ]]; then VLLM=($ERGO_PYTHON -m vllm.entrypoints.cli.main); else VLLM=(vllm); fi
+if [[ -n $ERGO_PYTHON ]]; then
+  where=$($ERGO_PYTHON -c 'import vllm_ergo_xpu; print(vllm_ergo_xpu.__file__)' 2>/dev/null | tail -n1)
+  if [[ -z $where ]]; then
+    echo "FATAL: ERGO_PYTHON=$ERGO_PYTHON cannot import vllm_ergo_xpu (pip install the plugin into it)" >&2; exit 1
+  elif [[ $where == $REPO/plugin/* ]]; then
+    echo "FATAL: installed mode, but vllm_ergo_xpu resolves to the checkout ($where)" >&2; exit 1
+  fi
+  echo "Ergo plugin: $where (installed mode)" >&2
+  VLLM=($ERGO_PYTHON -m vllm.entrypoints.cli.main)
+else
+  VLLM=(vllm)
+fi
 exec $VLLM serve $MODEL --served-model-name ergo \
   --tensor-parallel-size 4 --pipeline-parallel-size 3 --distributed-executor-backend mp \
   --max-model-len ${ERGO_MAX_MODEL_LEN:-65536} --max-num-seqs $SEQS --max-num-batched-tokens 2048 \
