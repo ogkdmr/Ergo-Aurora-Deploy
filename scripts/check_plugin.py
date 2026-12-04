@@ -29,6 +29,16 @@ from pathlib import Path
 
 GROUP, NAME, VALUE = "vllm.general_plugins", "ergo_xpu", "vllm_ergo_xpu:register"
 INIT = "vllm_ergo_xpu/__init__.py"
+# What register() puts in vLLM's registries: the module and name of this plugin's own object for each.
+IMPLEMENTATIONS = {
+    "model ErgoForCausalLM": ("vllm_ergo_xpu.model", "ErgoForCausalLM"),
+    "tokenizer ergo": ("vllm_ergo_xpu.tokenizer", "ErgoTokenizer"),
+    "renderer ergo": ("vllm_ergo_xpu.renderer", "ErgoRenderer"),
+    "reasoning parser ergo": ("vllm_ergo_xpu.parser", "ErgoParserReasoningAdapter"),
+    "tool parser ergo": ("vllm_ergo_xpu.parser", "ErgoParserToolAdapter"),
+    "transformers config ergo": ("vllm_ergo_xpu.config", "ErgoConfig"),
+    "vLLM config ergo": ("vllm_ergo_xpu.config", "ErgoConfig"),
+}
 
 
 def site_dirs() -> set[Path]:
@@ -118,6 +128,22 @@ def plugin_provenance() -> dict:
             "source": pip.get("url")}
 
 
+def implementation_problems(found: dict, expected: dict) -> list[str]:
+    """Each name must resolve to this plugin's own object. `found` holds what vLLM would use for each
+    name, or the exception it raised looking it up (not registered, or failing to load)."""
+    def name(obj):
+        return f"{obj.__module__}.{obj.__qualname__}" if hasattr(obj, "__qualname__") else repr(obj)
+
+    problems = []
+    for what, want in expected.items():
+        got = found.get(what)
+        if isinstance(got, Exception):
+            problems.append(f"vLLM cannot load the {what}: {type(got).__name__}: {got}")
+        elif got is not want:
+            problems.append(f"the {what} is {name(got)}, not this plugin's {name(want)}")
+    return problems
+
+
 def registration_problems() -> list[str]:
     """Run vLLM's plugin loader, as every vLLM process does, and check what it registered."""
     allowed = os.environ.get("VLLM_PLUGINS")
@@ -128,21 +154,38 @@ def registration_problems() -> list[str]:
 
     load_general_plugins()
     import vllm_ergo_xpu
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from vllm import ModelRegistry
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
     from vllm.reasoning import ReasoningParserManager
     from vllm.renderers.registry import RENDERER_REGISTRY
     from vllm.tokenizers.registry import TokenizerRegistry
     from vllm.tool_parsers import ToolParserManager
+    from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
     problems = []
     if not vllm_ergo_xpu.supports_vllm(vllm.__version__):
         problems.append(f"vLLM {vllm.__version__} is outside the plugin's supported {vllm_ergo_xpu.SUPPORTED_VLLM}")
-    if "ErgoForCausalLM" not in ModelRegistry.get_supported_archs():
-        problems.append("vLLM's plugin loader did not register ErgoForCausalLM")
-    registries = {"tokenizer": TokenizerRegistry.tokenizers, "renderer": RENDERER_REGISTRY.renderers,
-                  "reasoning parser": ReasoningParserManager.lazy_parsers,
-                  "tool parser": ToolParserManager.lazy_parsers}
-    problems += [f"no {kind} named ergo is registered" for kind, names in registries.items() if "ergo" not in names]
+    # Look each name up the way vLLM does: register() keeps a name that something else registered first.
+    lookups = {
+        "model ErgoForCausalLM": lambda: ModelRegistry.models["ErgoForCausalLM"].load_model_cls(),
+        "tokenizer ergo": lambda: TokenizerRegistry.load_tokenizer_cls("ergo"),
+        "renderer ergo": lambda: RENDERER_REGISTRY.load_renderer_cls("ergo"),
+        "reasoning parser ergo": lambda: ReasoningParserManager.get_reasoning_parser("ergo"),
+        "tool parser ergo": lambda: ToolParserManager.get_tool_parser("ergo"),
+        "transformers config ergo": lambda: CONFIG_MAPPING["ergo"],
+        "vLLM config ergo": lambda: _CONFIG_REGISTRY["ergo"],
+    }
+    found = {}
+    for what, lookup in lookups.items():
+        try:
+            found[what] = lookup()
+        except Exception as e:  # not registered, or failing to load
+            found[what] = e
+    expected = {what: getattr(importlib.import_module(module), attr) for what, (module, attr) in IMPLEMENTATIONS.items()}
+    problems += implementation_problems(found, expected)
+    if getattr(MODELS_CONFIG_MAP.get("ErgoForCausalLM"), "__module__", None) != "vllm_ergo_xpu":
+        problems.append("MODELS_CONFIG_MAP['ErgoForCausalLM'] (tokenizer_mode ergo) is not this plugin's")
     return problems
 
 

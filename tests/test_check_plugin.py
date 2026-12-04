@@ -1,8 +1,12 @@
-"""scripts/check_plugin.py --installed: which plugin copies count as installed in the chosen env.
-Fabricated environments, stdlib only. Real installs are checked in test_installed_mode.py."""
+"""scripts/check_plugin.py: which plugin copies count as installed in the chosen env (fabricated envs,
+stdlib only; real installs are in test_installed_mode.py), and which registrations count as the plugin's."""
 import importlib.util
+import subprocess
+import sys
 from importlib.metadata import PathDistribution
 from pathlib import Path
+
+import pytest
 
 spec = importlib.util.spec_from_file_location(
     "check_plugin", Path(__file__).resolve().parents[1] / "scripts" / "check_plugin.py")
@@ -141,8 +145,6 @@ def test_requires_exactly_one_entry_point_and_an_importable_package(tmp_path):
 
 def test_provenance_names_the_code_this_python_imports():
     """What bench.py records: from a checkout, its git revision; installed, the distribution and its source."""
-    import subprocess
-
     import vllm_ergo_xpu
 
     info = check_plugin.plugin_provenance()
@@ -166,3 +168,39 @@ def test_provenance_reads_the_commit_pip_recorded_for_a_git_install(tmp_path):
     pip = check_plugin.direct_url(PathDistribution(info))
     assert pip["vcs_info"]["commit_id"] == "abc123"
     assert check_plugin.git_revision(tmp_path) is None  # not a checkout of this repo
+
+
+def test_each_registered_name_must_be_this_plugins_object():
+    class Ours:
+        pass
+
+    class Theirs:
+        pass
+
+    expected = {"tokenizer ergo": Ours}
+    assert check_plugin.implementation_problems({"tokenizer ergo": Ours}, expected) == []
+    (theirs,) = check_plugin.implementation_problems({"tokenizer ergo": Theirs}, expected)
+    assert theirs.startswith("the tokenizer ergo is ") and theirs.endswith("Theirs, not this plugin's "
+                                                                           f"{__name__}.{Ours.__qualname__}")
+    (missing,) = check_plugin.implementation_problems({"tokenizer ergo": ValueError("not registered")}, expected)
+    assert missing == "vLLM cannot load the tokenizer ergo: ValueError: not registered"
+
+
+def test_registration_check_rejects_another_plugins_implementations():
+    """Copilot: only names were checked. register() keeps a name that something registered first, so a
+    competing ErgoForCausalLM or `ergo` tokenizer passed."""
+    pytest.importorskip("vllm", reason="needs vLLM (Aurora frameworks module)")
+    script = Path(__file__).resolve().parents[1] / "scripts" / "check_plugin.py"
+    code = ("from vllm import ModelRegistry\n"
+            "from vllm.tokenizers.registry import TokenizerRegistry\n"
+            "ModelRegistry.register_model('ErgoForCausalLM', 'json:JSONDecoder')\n"
+            "TokenizerRegistry.register('ergo', 'json', 'JSONEncoder')\n"
+            "import runpy, sys\n"
+            f"sys.argv = ['check_plugin.py']\nrunpy.run_path({str(script)!r}, run_name='__main__')\n")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=300)
+    assert r.returncode == 1, r.stdout + r.stderr
+    fails = [line for line in r.stdout.splitlines() if line.startswith("FAIL")]
+    assert fails == ["FAIL the model ErgoForCausalLM is json.decoder.JSONDecoder, "
+                     "not this plugin's vllm_ergo_xpu.model.ErgoForCausalLM",
+                     "FAIL the tokenizer ergo is json.encoder.JSONEncoder, "
+                     "not this plugin's vllm_ergo_xpu.tokenizer.ErgoTokenizer"]  # the other names are the plugin's
