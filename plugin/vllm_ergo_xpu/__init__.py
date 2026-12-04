@@ -1,5 +1,7 @@
 """Out-of-tree vLLM plugin: Amazon Ergo on Intel XPU (Aurora)."""
 
+__version__ = "0.2.0"
+
 
 def _register_chat() -> None:
     """Tokenizer, chat renderer and output parsers, all under the name `ergo`."""
