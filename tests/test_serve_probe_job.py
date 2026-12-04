@@ -46,6 +46,8 @@ HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
 # its logprobs are 0.01 lower and it takes the runner-up from token 5 on: a near-tie flip, as FP8 KV might.
 # With ERGO_NAN_CHECK=1 it logs nan_check's startup line, and answers its first request for the Rust prompt with
 # vLLM's HTTP 400 for a NaN logprob, logging an ERGO_NAN report as a checked worker would.
+# /v1/completions answers prompt_logprobs: every prompt token at logprob -0.1 (-0.105 given --hf-overrides, as an FP32
+# head would shift it), and HTTP 400 for a NaN (as vLLM, job 9159870) for prompts starting with $FAKE_NAN_TOKEN.
 FAKE_ERGO = """\
 import json, os, re, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -56,6 +58,7 @@ def log(level, msg):
     print(f"(Worker_PP1_TP2 pid=77) {level} {time.strftime('%m-%d %H:%M:%S')} [nan_check.py:1] ERGO_NAN {msg}", flush=True)
 if NAN:
     log("WARNING", "checks on (pp=1 tp=2, replay on, dump off): every stage of every layer is checked")
+LP = -0.105 if "--hf-overrides" in sys.argv[2:] else -0.1
 class Handler(BaseHTTPRequestHandler):
     def send(self, obj, ctype="application/json"):
         body = (obj if isinstance(obj, str) else json.dumps(obj)).encode()
@@ -70,6 +73,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send("vllm:num_preemptions_total 0\\n", "text/plain")
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        if self.path == "/v1/completions":
+            ids = body["prompt"]
+            if str(ids[0]) == os.environ.get("FAKE_NAN_TOKEN"):
+                msg = json.dumps({"error": {"message": "Out of range float values are not JSON compliant: nan",
+                                            "code": 400}}).encode()
+                self.send_response(400)
+                self.send_header("content-length", str(len(msg)))
+                self.end_headers()
+                return self.wfile.write(msg)
+            plp = [None] + [{str(t): {"logprob": LP, "rank": 1, "decoded_token": "x"},
+                             str(t + 1): {"logprob": LP - 1, "rank": 2, "decoded_token": "y"}} for t in ids[1:]]
+            return self.send({"choices": [{"index": 0, "text": "", "prompt_logprobs": plp}]})
         text = " ".join(m.get("content") or "" for m in body["messages"])
         n = 10 + len(text.split())
         if self.path == "/tokenize":
@@ -111,6 +126,25 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+"""
+# hf_reference_logits.py's reference step as the job runs it (`$HFREF_PYTHON scripts/hf_reference_logits.py ... --out
+# X`): writes a reference for two prompts at logprob -0.11 per token, and records its tile mask and whether a server
+# had started (the fake server's start log) to $FAKE_HFREF_SEEN.
+FAKE_HFREF = """\
+import json, os, sys
+out = sys.argv[sys.argv.index("--out") + 1]
+with open(os.environ["FAKE_HFREF_SEEN"], "w") as f:
+    json.dump({"argv": sys.argv[1:], "mask": os.environ.get("ZE_AFFINITY_MASK"),
+               "server_started": os.path.exists(os.environ["FAKE_STARTS"])}, f)
+if os.environ.get("FAKE_HFREF_FAIL"):
+    sys.exit(1)
+prompts = []
+for ids in ([7, 11, 13, 17, 19], [23, 29, 31]):
+    pos = [{"next": t, "next_logprob": -0.11, "top": [[t, -0.11], [t + 1, -1.11]]} for t in ids[1:]]
+    prompts.append({"text": f"prompt {ids[0]}", "token_ids": ids, "reference": pos})
+with open(out, "w") as f:
+    json.dump({"meta": {"top_k": 2}, "prompts": prompts}, f)
+print("wrote", out)
 """
 # A server's worker that left its process group but not its session (argv[1]: where to write its pid).
 STRAGGLER = """\
@@ -447,3 +481,70 @@ def test_nanhunt_probe_time_fits_the_job_budget(job):
     r = job.run(VARIANTS="nanhunt", NANHUNT_BUDGET="900", NANHUNT_DEADLINE="300", **NANHUNT)
     assert "[nanhunt_triton] nan probe (passes c4x1,c1x1, 8 tokens, no new request after 60 s)" in r.summary
     assert "[nanhunt_torch] nan probe (passes c4x1,c1x1, 8 tokens, no new request after 300 s)" in r.summary
+def hfref_job(job):
+    """The fake server, and FAKE_HFREF as the reference step: HFREF_PYTHON is a wrapper that drops the script path
+    (the job's `$HFREF_PYTHON scripts/hf_reference_logits.py ...`) and runs FAKE_HFREF; the comparison step still
+    runs the real script."""
+    job.fake_ergo()
+    job.script(job.tmp / "fake_hfref.py", FAKE_HFREF)
+    job.script(job.tmp / "hfref_python", f"#!/bin/sh\nshift\nexec python3 {job.tmp}/fake_hfref.py \"$@\"\n")
+    job.seen = job.tmp / "hfref_seen.json"
+    return {"HFREF_PYTHON": str(job.tmp / "hfref_python"), "FAKE_HFREF_SEEN": str(job.seen),
+            "FAKE_STARTS": str(job.starts)}
+
+
+def test_hfref_runs_the_reference_first_then_compares_each_server(job):
+    """VARIANTS=hfref: the transformers reference once, on tile 0 and before any server; then a BF16-logits server and
+    an FP32-logits one (--hf-overrides head_dtype float32), each compared with the reference, per prompt and overall."""
+    env = hfref_job(job)
+    r = job.run(VARIANTS="hfref", **env)
+    assert r.returncode == 0, r.summary
+    seen = json.loads(job.seen.read_text())
+    assert seen["mask"] == "0" and seen["server_started"] is False
+    assert seen["argv"][-2:] == ["--out", str(job.repo / "logs" / "serve" / "1" / "hfref" / "hf_ref.json")]
+    assert job.starts.read_text().splitlines() == ["args=[] len=unset triton=unset nan=unset",
+                                                   'args=[--hf-overrides {"head_dtype":"float32"}] len=unset triton=unset nan=unset']
+    s = r.summary
+    assert s.index("hfref: transformers reference on tile 0") < s.index("[hfref_bf16] vllm serve")
+    out = job.repo / "logs" / "serve" / "1"
+    for v, delta in (("hfref_bf16", 0.01), ("hfref_fp32head", 0.005)):
+        data = json.loads((out / v / "hf_vs_vllm.json").read_text())
+        assert data["overall"]["positions"] == 6 and data["overall"]["top1_agree"] == 1.0
+        assert abs(data["overall"]["next_mean"] - delta) < 1e-9 and abs(data["overall"]["next_max"] - delta) < 1e-9
+        rows = [line for line in s.splitlines() if line.startswith(f"[{v}] ")]
+        assert any(line.startswith(f"[{v}] prompt 7 ") and "100.0%" in line for line in rows), rows
+        assert any(line.startswith(f"[{v}] ALL ") and f"{delta:.4f}" in line for line in rows), rows
+    assert "JOB DONE" in s and "FAIL" not in s
+
+
+def test_hfref_skips_its_servers_when_the_reference_fails(job):
+    env = hfref_job(job)
+    r = job.run(VARIANTS="hfref", FAKE_HFREF_FAIL="1", **env)
+    assert r.returncode == 1, r.summary
+    assert "FAIL hfref reference (exit 1, see hfref/hf_ref.log)" in r.summary
+    assert "[hfref_bf16] skipped: no transformers reference" in r.summary
+    assert "[hfref_fp32head] skipped: no transformers reference" in r.summary
+    assert not job.starts.exists(), "a server started without a reference"
+
+
+def test_hfref_reuses_an_earlier_reference_and_reports_a_failed_request(job, tmp_path):
+    """HFREF_REFERENCE skips the reference step. A request the server answers with HTTP 400 (a NaN) fails the
+    comparison step, with the prompt's row saying why; the other prompt is still compared."""
+    env = hfref_job(job)
+    ref = tmp_path / "earlier_hf_ref.json"
+    subprocess.run(["python3", str(job.tmp / "fake_hfref.py"), "--out", str(ref)], check=True,
+                   env={**os.environ, "FAKE_HFREF_SEEN": str(tmp_path / "unused.json"), "FAKE_STARTS": "/nonexistent"})
+    r = job.run(VARIANTS="hfref_bf16", HFREF_REFERENCE=str(ref), FAKE_NAN_TOKEN="23", **env)
+    assert r.returncode == 1, r.summary
+    assert not job.seen.exists(), "the reference step ran despite HFREF_REFERENCE"
+    assert f"hfref: the transformers reference is {ref} (HFREF_REFERENCE)" in r.summary
+    assert "[hfref_bf16] prompt 23" in r.summary and "ERROR HTTP 400: Out of range float values" in r.summary
+    assert "1 of 2 requests failed" in r.summary and "FAIL [hfref_bf16] hfref comparison (exit 1)" in r.summary
+
+
+def test_hfref_fails_on_a_missing_reference_file(job, tmp_path):
+    env = hfref_job(job)
+    r = job.run(VARIANTS="hfref_fp32head", HFREF_REFERENCE=str(tmp_path / "none.json"), **env)
+    assert r.returncode == 1, r.summary
+    assert "is missing or empty" in r.summary and "[hfref_fp32head] skipped" in r.summary
+    assert not job.starts.exists()

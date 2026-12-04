@@ -50,6 +50,8 @@ class ErgoTokenizer(TokenizerLike):
         self._vocab = {piece: i for i, piece in enumerate(self._pieces)}
         self._special_ids = [i for i in range(n) if self.sp.is_control(i) or self.sp.is_unknown(i)]
         self._special_id_set = frozenset(self._special_ids)
+        self._special_tokens = [self._pieces[i] for i in self._special_ids]
+        self._max_chars_per_token = max(len(piece) for piece in self._pieces)
 
         missing = [p for p in CONTROL_PIECES if not self._is_control_piece(p)]
         if missing:
@@ -63,13 +65,16 @@ class ErgoTokenizer(TokenizerLike):
     def num_special_tokens_to_add(self) -> int:
         return 0
 
+    # The tokenizer does not change after load, so what it derives from the model is built once and shared, as
+    # vLLM's cached HF and Mistral tokenizers share theirs: callers must not modify the vocab or these lists. A fresh
+    # get_vocab() copied 262K entries, twice per parser (#20).
     @property
     def all_special_tokens(self) -> list[str]:
-        return [self._pieces[i] for i in self._special_ids]
+        return self._special_tokens
 
     @property
     def all_special_ids(self) -> list[int]:
-        return list(self._special_ids)
+        return self._special_ids
 
     @property
     def bos_token_id(self) -> int:
@@ -97,7 +102,7 @@ class ErgoTokenizer(TokenizerLike):
 
     @property
     def max_chars_per_token(self) -> int:
-        return max(len(piece) for piece in self._pieces)
+        return self._max_chars_per_token
 
     @property
     def truncation_side(self) -> str:
@@ -107,7 +112,7 @@ class ErgoTokenizer(TokenizerLike):
         return self.vocab_size
 
     def get_vocab(self) -> dict[str, int]:
-        return dict(self._vocab)
+        return self._vocab
 
     def get_added_vocab(self) -> dict[str, int]:
         # Nothing is added on top of the SentencePiece model; CONTROL pieces

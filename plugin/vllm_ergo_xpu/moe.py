@@ -90,7 +90,8 @@ class ErgoXpuFusedMoe:
                                                      rows_per_expert, unperm_to_perm)
             total = nan_check.check_remap(self.layer_id, routes, hidden_states, remapped)
         inter = m.inter_size * m.inter_size_scale
-        gemm1_out = torch.empty((n_in, inter), dtype=hidden_states.dtype, device=dev)
+        gemm1_out = (torch.zeros if ops.ZERO_MOE_BUFFERS else torch.empty)((n_in, inter), dtype=hidden_states.dtype,
+                                                                            device=dev)
         torch.ops._xpu_C.cutlass_grouped_gemm_interface(
             ptr_A=remapped, ptr_A_scale=None, ptr_B=m.w13,
             ptr_B_scale=m.gemm1_wei_scales, ptr_bias=None, ptr_D=gemm1_out,
@@ -112,7 +113,7 @@ class ErgoXpuFusedMoe:
         del gemm1_out
         # Rows of non-local routes are never written by the GEMM: the torch
         # path needs them zeroed, the Triton gather skips them via expert_map.
-        alloc = torch.empty if ops.USE_TRITON else torch.zeros
+        alloc = torch.empty if ops.USE_TRITON and not ops.ZERO_MOE_BUFFERS else torch.zeros
         gemm2_out = alloc((n_in, hidden_size), dtype=hidden_states.dtype, device=dev)
         torch.ops._xpu_C.cutlass_grouped_gemm_interface(
             ptr_A=act, ptr_A_scale=None, ptr_B=m.w2,

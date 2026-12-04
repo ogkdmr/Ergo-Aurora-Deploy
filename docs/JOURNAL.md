@@ -248,6 +248,33 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
   - The 16 × (60K prefill + 2048 decode) work took 956 s, about the same as 1 node (911 s).
 - **Conclusion for long-horizon agents:** 2-node endpoints are far better per node than 1-node ones, beyond the ≈3× estimate in #16. Decode speed per sequence at 2 nodes still needs a measurement, the agent benchmark (#15).
 
+## 2026-12-04: 16 Ergo endpoints via Aegis, with a five-harness swarm over them (job 9159761)
+- **Setup:**
+  - `scripts/pbs_aegis_validate.sh` (branch `aegis-scale`, PR #19) on 16 `debug-scaling` nodes.
+  - ExaForge's `configs/aegis_configs/ergo_16.yaml` (ExaForge PR #30, which adds `stage_dirs`), Aegis e8704d5, and this repo's plugin from main.
+  - Then the probes on every endpoint at once, then ExaForge's toy swarm (`SWARM=1`): 64 tasks per harness, 32 agents at a time, all 16 endpoints as `BASE_URL`s.
+- **Staging:**
+  - 626.1 GB went to 16 nodes in 883.9 s; on 1 node it takes 832 s (job 9159562), so 16× the nodes cost 6% more.
+  - Per target: `/tmp` 442.8 s and `/dev/shm` 439.9 s, one broadcast after the other at 0.66 GiB/s.
+  - 575 GB of RAM was left per node.
+- **Serving:**
+  - All 16 instances were healthy about 150 s after staging.
+  - `probe_api.py` (chat, `/v1/responses` and `/v1/messages`, 12 checks) and ExaForge's `smoke --expect-reasoning`: 0 failures on 16 endpoints.
+  - The vLLM logs show no errors, and every request returned 200.
+- **Swarm:** Pi and Hermes 64/64, OpenClaude 63/64, Claude Code 60/64, Codex 57/64. Median task time was 18–34 s. Every quarantined task traces to the model or the harness:
+  - **Tool skipped:** 5 one-turn answers (Claude Code and OpenClaude) never ran the Bash tool; four reversed the word wrongly, and the fifth is the leaked call below.
+  - **Leaked tool call (OpenClaude):** one call's arguments came back as text.
+  - **Missing answers (Codex):** two tasks ran the tool, then ended without a final message. That and the leaked call are #20, which looks into the `ergo` parser or the model's control tokens.
+  - **Codex start-up (ExaForge#29):** Codex's first wave of 32 simultaneous starts all failed, 17 by a Rust panic within 2 s and 15 by hanging with no output for 300 s. Most retries passed.
+- **The script's verdict** now counts wrong answers apart from failed tasks; `SWARM_STRICT=1` keeps the strict rule.
+- **What it settles:**
+  - ExaForge #18 (staging at 1 and 16 nodes) and #19 (16 endpoints via Aegis, probes on all, OpenClaude end to end) meet their acceptance.
+  - #8's "N independent replicas" is covered by Aegis, now at 16 nodes. The router is ExaForge's sticky, KV-aware scheduler.
+- **Next:**
+  - Concurrent staging (Aegis branch `concurrent-staging`, `stage_streams`) for #9;
+  - #20;
+  - the quality and long-context probes (#7, #17).
+
 ## 2026-12-04: needle and numerical-agreement probes (#7, #17, #6; branch `quality-probes`)
 - **Why:** FP8 KV doubles capacity (job 9159060), but nothing has checked that it keeps long-context retrieval or the model's numbers. #7 also still wants needles at 32K/128K and the 16K prefill row.
 - **`scripts/needle_probe.py`** (stdlib): a grid of prompt lengths × needle depths, one streamed chat request at a time, thinking off.
@@ -299,6 +326,237 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
   - Not deterministic, so it is being hunted with opt-in finite checks (branch `nan-hunt`). The job's exit 1 comes from those two errors.
 - **Issue comments:** #7, #17 and #6.
 
+## 2026-12-04: independent reference check against Hugging Face transformers' Ergo (#6; branch `hf-reference`)
+- **Why.** tests/test_moe.py checks the XPU kernel against a torch MXFP4 reference we wrote ourselves, so a misreading
+  of the checkpoint layout or the architecture shared by both would pass. transformers' own Ergo is an independent
+  reading.
+- **Reference.** transformers 5.26.0 (released 02:09 UTC today) contains Ergo (b5345886a, transformers PR #51575)
+  and the per-expert post-norm on the stock experts backends (fe0951406, PR #51615); `models/ergo/` has not changed
+  since. Venv `~/.venvs/ergo-ref`: `--system-site-packages` over the frameworks module, then
+  `pip install --no-deps transformers==5.26.0 huggingface-hub==2.4.0 tokenizers==0.23.3`. 5.26 needs hub >= 2.4 and
+  tokenizers >= 0.23.1 at import, where the module has 1.16.1 and 0.22.2, which stay as they are. torch 2.13.0a0 (XPU
+  build) and safetensors 0.8.0 come from the module.
+- **transformers can't load this checkpoint.** Its MXFP4 quantizer only handles GPT-OSS (`*_blocks`/`*_scales`), and
+  the model card sends transformers users to the BF16 release (Amazon-FMR/Ergo-bf16). So "HF's routine" is
+  `convert_moe_packed_tensors`, fed the checkpoint bytes as [E, out, in/32, 16] blocks; it returns HF's [E, in, out].
+- **Dequantization of the real experts** (`tests/reference/test_mxfp4_dequant.py`, 25 s): layers 1/31/63, experts
+  0/131/255, up and down. transformers' routine, test_moe.py `deq`, vllm_xpu_kernels' `dequant_wei` on the views
+  `ErgoXpuFusedMoe` passes, and the replay's copy agree **bit for bit** on 6.0e8 values; BF16 is exact. Of the 1275
+  tensors, only the 63 MoE layers' routed up/down (+ scales) are U8; the dense MLP, shared expert, attention, router
+  and head are BF16.
+- **Ground truth** (`test_mxfp4_vs_bf16_release.py`, opt-in with `ERGO_BF16_RELEASE=1`, 14 MB of HTTP range reads):
+  the MXFP4 release was made by SGLang PR #54467's `quantize_ergo_checkpoint.py`. Amazon's BF16 weights, re-quantized
+  by an independent implementation of its documented algorithm, reproduce the checkpoint's codes and scales
+  **byte for byte**: [E, out, in/2] along `in`, low nibble first, bias 127, without trusting either side.
+- **Tiny forward** (`test_hf_forward.py`, 12 s): the released config.json shrunk (8 layers, 3 and 7 global, window 8,
+  16 experts top-4), every parameter random, experts random MXFP4. HF's `save_pretrained` writes the published layout
+  (its reverse conversion mapping), and its `from_pretrained` reads it back. `tests/reference/ergo_mirror.py` replays
+  model.py/moe.py with ops.py's functions and the plugin's loader rules on the MXFP4 version. FP32: the same experts for
+  every token in every MoE layer, and every layer's residual and the logits within **8e-7** relative, for HF's eager,
+  grouped_mm and batched_mm experts. BF16, each layer fed HF's input: 3.2e-3 to 4.2e-3 (logits 1.7e-3); 2 of 168
+  token-layers flip a near-tie expert.
+  - **Mutation run:** of 26 plausible porting bugs, 25 fail the FP32 test (both window off-by-ones, NeoX RoPE, the
+    bias in the weights, a transposed square `wo`, ...). The 26th, an E8M0 bias of 128, is invisible to any forward:
+    a per-expert RMSNorm follows every expert, and it cancels a power-of-two factor (up to its 1e-12 eps).
+- **Real weights** (`test_real_layer.py`, 12 s, 5 GB): the checkpoint's layer 0 (dense MLP, local attention) through
+  transformers' modules and the replay, FP32: 2e-7 relative. MoE layers (~35 GB each in transformers' module) are
+  left to the node script.
+- **Audit** (`docs/reference_audit.md`, 28 items): **no bug found.** The numeric differences are at BF16 rounding or
+  below: q/k rounded twice in HF, HF's routing weights rounded to BF16, FP32 vs FP64 RoPE frequencies (3e-5 rad within
+  the window), and the plugin's BF16 shared-expert sum even in an FP32 model. The largest are the plugin's deliberate
+  BF16 logits (HF, upstream vLLM and NeMo use FP32) and the TP/EP all-reduces in BF16.
+- **NaN in job 9159870** (coordinator's request). Requests 4 and 5 of the quality set (`code_rust`, `code_shell`, back
+  to back) returned HTTP 400 for NaN logprobs, after their usual ~10 s; the rerun was clean. Checked:
+  - **The data:** all 126 E8M0 scale tensors (3.4e10 bytes) lie in 94..126 (2^-33..2^-1), with no 0xFF (NaN) and no
+    253/254 (which overflow for large codes). All 1275 tensors are finite.
+  - **The plugin's math:** every norm is FP32 with eps 1e-12; the router is FP32 with a clamped sum; the gated
+    residual's stable form never takes the square root of a negative; no attention row is all-masked; there is no
+    softcap. `test_nan_paths.py` (26 tests, plus an opt-in full scan) pins all of this down with crafted inputs,
+    against the plugin's own `route`, ops.py and transformers' modules. The norms only propagate a non-finite value
+    (inf becomes NaN at the next RMSNorm); they never create one.
+  - **CPU replay** (`replay_generation.py`, 34 min, 30 GB): both prompts as the rerun generated them (prompt ids
+    rebuilt with the chat template, sha256 equal to the probe's), through the plugin's math in BF16, one real layer
+    at a time. No non-finite value anywhere. The largest activation is 1.2e5 (layer 5's experts), the logits reach
+    68. Against the server's logprobs: top-1 95.3% / 98.4%, mean |Δ| 0.062 / 0.036 nats (max 2.47 / 0.72), above
+    the server's own run-to-run 0.0135.
+  - **So:** the NaN came from below the plugin's Python: an XPU kernel, oneCCL, or memory. Next run: set
+    `VLLM_COMPUTE_NANS_IN_LOGITS=1`, A/B `ERGO_TRITON=0` (the Triton path leaves GEMM2's output unzeroed), and stream
+    the two prompts to find the first NaN position. Plugin options for the coordinator: zero-fill the GEMM outputs
+    (moe.py:73, 84), or an env-gated finiteness sentinel per sublayer.
+- **Node script** (`scripts/hf_reference_logits.py`): transformers' layers built one at a time from the MXFP4
+  checkpoint, using transformers' own rename and transpose rules and its dequantization, about 35 GB on one tile. On
+  the tiny checkpoint it gives the same parameters, dtypes and logprobs as `from_pretrained`, to the last bit. It runs
+  in two steps because a tile can't hold it beside vLLM: (1) the reference, then (2) vLLM's `prompt_logprobs` for the
+  same ids, compared on top-1 agreement and |Δlogprob| of the next token and of the shared top-k. Prompts: 5 short
+  ones (19-61 tokens; the chat one with a short system prompt, as the template's default is long), plus 640 tokens of
+  LICENSE to cover the 512-token window.
+- **Learned:**
+  - transformers 5.26's `from_pretrained` enables Hub kernels by default and fails without the `kernels` package;
+    the reference passes `use_kernels=False`.
+  - HF derives head_dim as hidden / heads (128 here, as config.json).
+  - A cold Lustre file reads at 0.41 GB/s with one sequential reader (safetensors `get_tensor`) and 2.2 GB/s with 8
+    parallel `readinto`s (login node), so the script reads a layer's shard in parallel, one layer ahead.
+  - `node.sh` with `ERGO_PYTHON` insists on an installed plugin, so the reference step calls the venv's python
+    directly.
+- **Next:**
+  - Run step 1 on a free node (~10 min, read-bound: 626 GB at ~2 GB/s, then dequantization and forward), then step 2
+    against `serve_ergo.sh`.
+  - Repeat step 2 with `--hf-overrides '{"head_dtype": "float32"}'`, to separate the BF16 head from the rest.
+  - Put the numbers in the README table that #6 asks for.
+
+## 2026-12-04: the transformers comparison as one node job; FP32 logits; a zero-fill switch (#6; branch `hfref-job`)
+- **Branch.** `hfref-job` is `quality-probes` plus a merge of `hf-reference`. The journal was the only conflict, and
+  both entries are kept.
+- **`qsub -A <project> -v VARIANTS=hfref,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh`.** Before any server starts,
+  `hf_reference_logits.py` builds the reference on tile 0 alone (`ZE_AFFINITY_MASK=0`, the ergo-ref venv, at most
+  `HFREF_TIMEOUT` 1500 s). Then two servers each get the reference's token ids as prompt-logprob requests:
+  `hfref_bf16` (the plugin as served) and `hfref_fp32head` (FP32 logits).
+  - `summary.txt` gives, per prompt and for all: top-1 agreement, and |Δlogprob| of the next token and of the shared
+    top-k.
+  - A failed reference skips both servers. `HFREF_REFERENCE=<hf_ref.json>` reuses an earlier job's reference.
+- **FP32 logits need no plugin change.** `--hf-overrides '{"head_dtype":"float32"}'` sets `model_config.head_dtype`.
+  vLLM's `LogitsProcessor`, which is the plugin's `compute_logits`, then runs the BF16 head on FP32 operands: BF16
+  products with FP32 accumulation and output, as transformers does.
+  - `tests/test_fp32_head.py` checks this through the plugin's own `ErgoForCausalLM` on CPU. By default the logits
+    are BF16; with the override they are bit for bit `F.linear(h.float(), W.float())`.
+  - On XPU the cast copies the head's shard to FP32 every step: 2 GiB per last-stage tile.
+- **`ERGO_ZERO_MOE_BUFFERS=1`** (off by default; a flag in `ops.py`, two lines in `moe.py`, kept small for `nan-hunt`):
+  both grouped GEMMs write into `torch.zeros`, so the NaN hunt can A/B it. The torch path already zero-fills GEMM2.
+  `tests/test_moe_zero_buffers.py` runs the real `ErgoXpuFusedMoe.__call__` on CPU against fake XPU ops.
+- **`hf_reference_logits.py`:** a request vLLM fails (job 9159870's NaN 400) is now that prompt's row. The other
+  prompts are still compared, and the script exits 1.
+- **Budget** (one debug hour, `TESTS=0 AGENTS=0`): ~35 min.
+  - The reference takes 10-15 min: 626 GB at ~2 GB/s, then dequantization and the forward.
+  - Each server takes ~8.5 min to become healthy (511 s in job 9159870), each comparison under a minute, each stop
+    ~1.5 min.
+  - If the reference runs into its timeout, the job takes ~50 min.
+- **Tests:** CPU suites green before each commit: frameworks, exaforge-env with `PYTHONPATH=plugin`, and
+  `tests/reference` with the ergo-ref venv. The job tests drive the real script against fake servers and a fake
+  reference step.
+- **Next:** run the job. Then put its numbers in the README table that #6 asks for.
+
+## 2026-12-04: a tool-call probe for the swarm's two failures (#20; branch `toolcall-probe`)
+- **Why:** in job 9159761, OpenClaude's toy-027 answered with half a call, `{"command":"printf '%s' 'swarm' | rev","description":"Reverse the word swarm"}}`. Codex's toy-009 and toy-024 ran the tool and then ended with no agent message (359 and 122 output tokens). The servers logged nothing, so telling the model from the parser needs raw outputs with their control tokens.
+- **Request set** (`scripts/data/toolcall_requests.jsonl`, 6 requests): turn 1 and the turn after one tool result, for OpenClaude 0.1.7 (chat completions), Codex 0.173.0 (Responses) and Claude Code 2.1.335 (Messages).
+  - Captured by running each CLI once through `exaforge swarm run`, with the job's own swarm code (`~/wt/exaforge-scale`) and the very item that failed. The endpoint was a recording mock adapted from ExaForge's real-harness mock. It answers turn 1 as vLLM with the ergo parsers would: reasoning, then the call, with the arguments Ergo wrote in toy-027.
+  - Converted with vLLM's own code: `construct_input_messages` and `construct_tool_dicts` for Responses, `AnthropicServingMessages._convert_anthropic_to_openai_request` for Messages. The workdir paths in the prompts were renamed to the swarm's.
+  - **They render to the failed tasks' own prompts:** openclaude-turn1 is 3170 tokens (toy-027's `input_tokens`) and claude_code-turn1 3310 (toy-005's). codex-turn1 is 4906; toy-028, a single-turn Codex task, had 4912.
+  - **What is lost:** Codex request fields with no chat equivalent (`include`, `store`, `prompt_cache_key`, `parallel_tool_calls`, item ids). Also, turn 2's history holds a one-sentence stand-in reasoning where Ergo's was about 300 tokens: the swarm counted 10192 prompt tokens over toy-009's two turns, 9906 here.
+- **Sampling, the issue's question:** none of the three CLIs sends temperature or top_p, so `generation_config.json` applies: 1.0 and 0.99. They send only output limits: OpenClaude `max_completion_tokens` 32000, Claude Code `max_tokens` 32000 with effort high, Codex nothing. Thinking stays on for all three. Whether the rates depend on sampling is a second run with `--temperature` or `--top-p`.
+- **`scripts/toolcall_probe.py`:**
+  - `run` (stdlib) renders each request with `/tokenize`, which uses the chat renderer. It then samples `/v1/completions` on those ids with `skip_special_tokens: false` and `return_token_ids`, both checked in the 0.26 source.
+  - Samples run `--parallel` at a time, interleaved, and a `--time-budget` stops new ones. Each line is written as soon as it is known.
+  - `--ctrl-logprobs` (`logprob_token_ids`) is off by default: logprobs have not run on the XPU server yet, and a crash there would cost the capture.
+  - `classify` classes each output from its token ids alone. It replays the output through the server's real composition: vLLM's `SlowIncrementalDetokenizer` makes the deltas, and `ParserManager`'s DelegatingParser parses them. The replay runs one token per delta, in merged deltas of 2, 3, 5 and 8 tokens (a busy server merges them in `RequestOutputCollector`), non-streaming, as Responses' final parse with the streamed parser, and through ErgoParser alone. It reports what each path lost and what each agent received.
+- **Findings on CPU** (synthetic outputs in the real tokenizer's ids):
+  - **toy-027 reproduced byte for byte.** `<ctrl3>{"name":"Bash","arguments":<ctrl2>{"command":...}}<ctrl4><ctrl100>` is 31 tokens, the task's `output_tokens` exactly. The stream gives reasoning `<ctrl3>{"name":"Bash","arguments":` and content equal to OpenClaude's answer.
+    - The canonical tokenization merges `":{"` into one token, so the model wrote `":` and `{"` around `<ctrl2>`, which the count also needs.
+    - Reading: the model opened the call while still reasoning and closed reasoning inside the call body. The parser follows its transitions: a `<ctrl3>` in reasoning starts no call (the server keeps it as text in reasoning), and a `<ctrl4>` in content is dropped, so no call is made.
+  - **The server leaks control-token text where ErgoParser alone does not.** The server's DelegatingParser runs the reasoning adapter with `skip_tool_parsing`, which keeps control tokens as text:
+    - `<ctrl3>` and `<ctrl4>` inside reasoning stay in `reasoning`.
+    - When a streamed turn ends in reasoning, `<ctrl100>` is appended to its reasoning.
+    - Non-streaming, and in `response.completed`, a stray `<ctrl4>` or `<ctrl0>` in content stays in `content`. The cause: when the tool pass finds no call, the delegating parser returns the reasoning pass's content.
+  - **Merged deltas misplace reopened reasoning.** Say one delta holds `<ctrl2>` and then `<ctrl1>`. The handoff passes the tool adapter the reasoning pass's content text, without the `<ctrl1>` it consumed, but with all the delta's ids. The scanner defers that anchor, and the rest is misplaced: `r<ctrl2>a<ctrl1>more<ctrl2>b` gives content `amore<ctrl2>b` instead of reasoning `rmore` and content `ab`.
+  - **A call body that is not JSON** streams as the call with empty arguments. Non-streaming, its arguments are the whole raw body.
+  - **A turn without `<ctrl2>`** gives reasoning only on every path, which is Codex's "no last agent message". The Codex CLI never showed the reasoning, so only node data can say whether this caused toy-009 and toy-024.
+  - **Strict xfails:** these bugs are 10 strict xfails in `tests/chat/test_toolcall_classify.py`. The parser is unchanged on this branch.
+  - **Side findings:**
+    - `ErgoTokenizer.get_vocab()` copies 262K entries, 8.4 ms on a login node. One server parser costs 19.3 ms, and a streamed chat request builds two: about 40 ms of synchronous API-server CPU per request.
+    - Responses usage reports `reasoning_tokens` 0, as Codex showed. vLLM counts the tokens between `<ctrl1>` and `<ctrl2>` in the output, but Ergo's `<ctrl1>` is in the prompt.
+- **`pbs_serve_probe.sh` variant `toolcall`:**
+  - Serves eagerly at the swarm's 65536 tokens, samples up to `TOOLCALL_N` (500) per request, 64 at a time, for at most `TOOLCALL_BUDGET` (720) s, then classifies.
+  - It is self-contained: one step line, one function and one case line, placed away from the lines that `quality-probes` changes.
+- **Tests:** 51 new.
+  - 26 stdlib tests run in CI: one per class with the real control ids, the judge, `run` against a stub, and the request set.
+  - 23 in `tests/chat`: the classes replayed on the real tokenizer, the toy-027 reproduction, the 10 xfails, `run` then `classify` through the CLI, and the request set through `TokenizeChatRequest`.
+  - 2 job tests: a failed probe fails the variant, and an end-to-end run against a fake Ergo.
+- **Budget for `VARIANTS=toolcall,TESTS=0,AGENTS=0`** (estimated, about 25 min):
+  - Cold start: 9–10 min.
+  - Capture: at most 12 min. With the swarm's 30–100-token turns at about 300 tok/s aggregate, 3000 samples may finish sooner.
+  - Classification: about 0.05 s per output, 2–3 min for 3000.
+  - Stop: about 1.5 min.
+- **Next:**
+  - Run it on a debug node.
+  - Read the class rates, per harness and turn, and the control-token examples.
+  - Then decide between a parser fix and a tolerant recovery. If `<ctrl3>` in reasoning ends reasoning and starts a call, the call must also drop a `<ctrl2>` that falls inside its body, which toy-027 had.
+
+## 2026-12-04: the #20 parser fixes, checked on job 9160006's 2,137 outputs (branch `parser-fixes`)
+- **Why:** the probe (above) found parser bugs on synthetic outputs. Job 9160006 then sampled 2,137 real outputs of its six requests at 1.0 / 0.99: 1,007 calls, 1,123 answers and 7 malformed outputs.
+  - **5 turns that never closed reasoning,** 1.4% of Codex's answer turns. Each is the answer itself, written without the empty `<ctrl1><ctrl2>` block that well-formed answers open with. This is Codex's "no last agent message".
+  - **1 call without `<ctrl3>`,** and without its name too: `{"command":...}<ctrl4>`.
+  - **1 body missing a quote:** `{"name":"exec_command",arguments":...}`.
+  - **0 of toy-027's shape.**
+- **Where the fixes live:** the server composes two ErgoParser adapters with vLLM's DelegatingParser. The reasoning adapter parses until reasoning ends and the tool adapter parses the rest. The fixes make that composition give what ErgoParser alone gives. They are all in the plugin (`parser.py`, `tokenizer.py`) and patch no vLLM code; where vLLM forces a behaviour, the plugin works around it.
+- **Commits**, each with its tests (both suites run before each):
+  1. **Pin well-formed turns** (`tests/chat/data/parser_golden.json`): 53 turns × 9 paths, made with the unchanged parser. It holds the tests/chat corpus and seeded synthetic turns: thinking on and off, 0–3 calls, `<ctrl100>`/`<eos>`/max_tokens, tool_choice none.
+  2. **No control-token text in reasoning or content** (7 strict xfails pass).
+     - Streaming: the engine ignores `skip_tool_parsing` while reasoning.
+     - Non-streaming: the reasoning pass parses with the whole grammar and hands the tool pass the content plus only the calls it found, as `<ctrl3>{body}<ctrl4>`.
+  3. **Merged deltas parse as single tokens** (2 strict xfails pass). The streaming reasoning pass hands the tool pass the raw rest of the delta, and `extract_content_ids` gives the ids after the *first* `<ctrl2>`, so text and ids match. Two vLLM behaviours forced workarounds:
+     - **One pass's reasoning is kept, not both:** in the handoff delta the DelegatingParser keeps only one pass's reasoning (`r<ctrl2>a<ctrl1>more` lost `r`). The tool adapter now holds its first delta's reasoning for one delta.
+     - **Text after a call:** 0.26's `_events_to_delta` put text deferred after a call before the delta's earlier text (main fixed that), and never sent what was left after the last delta. Content after a call was lost non-streaming.
+
+     The property test (`test_parser_splits.py`, hypothesis) draws free and turn-shaped outputs and requires that each give the same result through all of these, on the server and on ErgoParser alone:
+     - any random split into deltas;
+     - one token per delta;
+     - one delta for the whole output;
+     - non-streaming;
+     - Responses' final parse.
+
+     It fails the fix-1 parser from random examples alone. It passes 4,000 derandomized and 10,000 random examples.
+  4. **A call body that is JSON but not an object** (`""`, `[...]`, `null`) raised AttributeError out of the engine and failed the request. The random property run found it.
+  5. **Construction cost:**
+     - The tokenizer builds its vocab, special lists and `max_chars_per_token` once and shares them.
+     - Each parser engine is a copy of a prototype built once per tokenizer and config.
+     - CPU medians: `get_vocab()` 3.4–4.0 ms → 0.0002 ms, `max_chars_per_token` 8.9 ms → 0.0001 ms, a DelegatingParser 8.8–9.0 → 0.033 ms (about 270×).
+     - A streamed chat request builds three DelegatingParsers (serving, the renderer's `adjust_request`, the stream generator), which cost 32–38 ms and now 0.1 ms.
+  6. **A turn that never leaves reasoning answers with it.**
+     - `ERGO_PARSER_PROMOTE_REASONING`, on by default. Non-streaming (and Responses' `response.completed`) moves the text to `content`. A stream has sent it as reasoning already, so it sends it again as content at the end; holding reasoning back could leave a stream silent for minutes.
+     - Not promoted: a turn with content, with a call, or with call markup in its reasoning (that would turn a call's JSON into the answer).
+     - Cut by max_tokens counts too: the non-streaming parse has no token ids to tell a stop from a cut.
+  7. **`ERGO_PARSER_RECOVER=1`, off by default:** a `<ctrl3>` while reasoning ends reasoning and opens the call, and control tokens inside a body are dropped. toy-027's output comes out as its Bash call on every path; the former strict xfail is a test with the flag on.
+  8. **The node corpus as a test** (`tests/chat/data/node_9160006.jsonl.gz`, 1,454 distinct outputs, 80 KB). The test checks that the classes match the node run's, and that each replayed output loses exactly what its class allows. `ERGO_NODE_CORPUS=all` replays all of them.
+- **Job 9160006 replayed on CPU, before → after** (`toolcall_probe.py classify`; stream / non-streaming):
+  - no_ctrl2: 5 no_answer, with control text in the stream / 5 no_answer → ok / ok.
+  - call_no_ctrl3: ok / ctrl_text → ok / ok.
+  - bad_json: garbled → garbled.
+  - The 2,130 calls and answers: ok → ok.
+  - Codex turn 2 got an answer 351 → 356 times of 356. The other requests are unchanged.
+  - `ERGO_PARSER_RECOVER=1` gives the same counts: no output had toy-027's shape.
+- **Upstream** (vLLM main and transformers main, read on 2026-12-04):
+  - **vLLM main's Ergo parser has our transitions,** and its DelegatingParser has the same handoff and the same reasoning merge.
+    - By its code, its engine now drops stray `<ctrl0>`, `<ctrl100>` and `<ctrl4>` even under `skip_tool_parsing`, but still keeps a `<ctrl3>` written while reasoning as reasoning text.
+    - It recovers neither case.
+  - **Upstream prevents both cases at sampling instead.** It serves Ergo with `ErgoStrictThinkingLogitsProcessor`: while reasoning, `<ctrl2>` is the only special id the model may sample, and not as the first token. That rules out toy-027's `<ctrl3>` and a turn that ends inside reasoning. The plugin doesn't port it; promotion and recovery stand in for it.
+  - **Other parsers on a missing end marker:** Qwen3, DeepSeek-R1 and gpt-oss leave the turn as reasoning only. NemotronV3 promotes the way commit 6 does, but only when the request asks (`force_nonempty_content`, or thinking off).
+  - **transformers:**
+    - 5.14.1, the frameworks version, can't load the checkpoint's `response_template` (unknown key `join`).
+    - Main parses with it and recovers nothing: control tokens stay as text.
+- **Tests:** frameworks 383 passed and 29 skipped; CPU CI 95 passed and 18 skipped (the chat modules skip without vLLM). The 10 strict xfails are now passing tests, and none are left.
+- **Not fixed:**
+  - Responses usage still reports 0 reasoning tokens.
+  - A call body that is not valid JSON streams with empty arguments but parses with its raw body (vLLM's engine). The node's missing-quote body is one.
+  - The non-streaming parse reads text only, because the DelegatingParser gives the passes no token ids. Typed `<ctrlN>` text then counts as a control token there: a call in content, dropped in reasoning.
+  - Whitespace-only content next to calls is dropped non-streaming only.
+  - With `--reasoning-parser ergo` alone (no `--enable-auto-tool-choice`), vLLM passes content after reasoning through raw.
+  - A control token inside a call body is argument text unless `ERGO_PARSER_RECOVER=1`.
+  - The three vLLM behaviours above, the reasoning merge, the deferred-text order and the last-`<ctrl2>` content ids, are worth reporting upstream.
+- **Next:**
+  - A 16-endpoint rerun with the defaults: the acceptance check, no leaked calls and no empty answers.
+  - Porting the strict-thinking processor would stop both malformed shapes at sampling.
+
+## 2026-12-04: review fixes for PR #27 (branch `parser-fixes`)
+Copilot found three bugs in the #20 fixes. Each is fixed by its own commit, and each commit's regression test fails on the commit before it.
+- **Promotion ignored what the request asked** (P1).
+  - A turn cut by `max_tokens` while reasoning was promoted too.
+  - So was a turn whose request had `include_reasoning: false`, which then got its hidden reasoning back as the answer.
+  - Promotion now needs the turn to end with `<ctrl100>`/`<eos>` and the request to show reasoning.
+  - That needs the token ids non-streaming, but vLLM 0.26's `DelegatingParser.parse` drops the ids the serving code gives it (main's too). So `register()` wraps `ParserManager.get_parser`: with `--reasoning-parser ergo` it returns `ErgoDelegatingParser`, whose `parse()` hands the reasoning adapter the ids. This is upstream's own pattern of model-specific compositions (`KimiK3Parser`), for which 0.26 has no hook.
+  - The streaming reasoning pass sees the request only in `get_streaming_fallback_content`, which the DelegatingParser calls just before `finish_streaming`.
+  - Job 9160006's 5 `no_ctrl2` turns ended with `<ctrl100>`: still promoted, on every path.
+- **Recovery dropped typed text** (P2). With `ERGO_PARSER_RECOVER=1`, a `<ctrl2>` the model typed in an argument was dropped non-streaming. The non-streaming reasoning pass now reads the ids. Any pass without them (the tool pass re-parses text) runs without the recovery's rules.
+- **A call named `123` failed the request** (P2), even with `tool_choice: "none"`: vLLM built a `FunctionCall` from it, which raised. A name that is not a string is now no call, and the reasoning pass applies `tool_choice: "none"` before it builds any call.
+- **Tests:** frameworks 393 passed, 29 skipped; CPU CI 95 passed, 18 skipped. The node corpus replays clean in full (`ERGO_NODE_CORPUS=all`).
 ## 2026-12-04: where the NaN logprobs come from (#20; branch `nan-hunt`)
 - **Evidence:** job 9159870's first BF16 quality run (the entry above). Its two NaN failures came on a fresh server that had served only the three prefill rows; the requests ran one at a time, at 128 tokens, with `logprobs` and `top_logprobs: 5`. vLLM had a NaN logprob to serialize, so some step's logits held a NaN; the rerun and the FP8 server had none.
   - What the hunt adds from that server's log: vLLM ran with async scheduling, FlashAttention 2 and 64-token KV blocks.
