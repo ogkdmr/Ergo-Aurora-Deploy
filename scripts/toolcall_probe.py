@@ -438,23 +438,6 @@ def _fragments(body):
 
 # ---------------------------------------------------------------- classify (vLLM) ----
 
-class _SharedVocab:
-    """The tokenizer, with one vocab for all parsers: ErgoTokenizer.get_vocab() copies its 262K entries, once per
-    parser engine, which made most of a replay's time (the parsers only read it)."""
-
-    def __init__(self, tok):
-        self._tok, self._vocab = tok, tok.get_vocab()
-
-    def get_vocab(self):
-        return self._vocab
-
-    def __len__(self):
-        return len(self._tok)
-
-    def __getattr__(self, name):
-        return getattr(self._tok, name)
-
-
 class Replayer:
     """Feeds raw outputs to the `ergo` parsers the way vLLM 0.26's server does."""
 
@@ -467,7 +450,6 @@ class Replayer:
         from vllm.sampling_params import SamplingParams
 
         self.tok = tokenizer or ErgoTokenizer.from_pretrained(model_dir)
-        self._ptok = _SharedVocab(self.tok)   # what the parsers and the detokenizer get
         self.server_cls = ParserManager.get_parser(tool_parser_name="ergo", reasoning_parser_name="ergo",
                                                    enable_auto_tools=True)
         self.sampling = SamplingParams(skip_special_tokens=False, max_tokens=1)
@@ -483,26 +465,30 @@ class Replayer:
             payload["tool_choice"] = body["tool_choice"]
         return ChatCompletionRequest.model_validate(payload)
 
-    def deltas(self, prompt_ids, out_ids, finish_reason, chunk):
-        """(delta_text, delta_token_ids, finished) as the server's SlowIncrementalDetokenizer makes them;
-        the text of a stop token is left out, as without include_stop_str_in_output."""
+    def deltas(self, prompt_ids, out_ids, finish_reason, chunk, cuts=None):
+        """(delta_text, delta_token_ids, finished) as the server's SlowIncrementalDetokenizer makes them, in deltas
+        of `chunk` tokens or split at the positions `cuts`; the text of a stop token is left out, as without
+        include_stop_str_in_output."""
         import types
 
         from vllm.v1.engine.detokenizer import SlowIncrementalDetokenizer
 
         req = types.SimpleNamespace(sampling_params=self.sampling, prompt_token_ids=list(prompt_ids),
                                     prompt_embeds=None)
-        detok = SlowIncrementalDetokenizer(self._ptok, req)
+        detok = SlowIncrementalDetokenizer(self.tok, req)
         stopped = finish_reason == "stop" and bool(out_ids) and out_ids[-1] in self.stop_ids
-        for i in range(0, len(out_ids), chunk):
-            new = list(out_ids[i:i + chunk])
-            last = i + chunk >= len(out_ids)
+        n = len(out_ids)
+        cuts = range(chunk, n, chunk) if cuts is None else sorted(c for c in set(cuts) if 0 < c < n)
+        bounds = [0, *cuts, n] if n else []
+        for i, end in zip(bounds, bounds[1:]):
+            new = list(out_ids[i:end])
+            last = end == n
             detok.update(new, stopped and last)
             yield detok.get_next_output_text(last, delta=True), new, last
 
-    def stream(self, parser, request, prompt_ids, out_ids, finish_reason, chunk):
+    def stream(self, parser, request, prompt_ids, out_ids, finish_reason, chunk, cuts=None):
         reasoning, content, calls = [], [], {}
-        for text, ids, last in self.deltas(prompt_ids, out_ids, finish_reason, chunk):
+        for text, ids, last in self.deltas(prompt_ids, out_ids, finish_reason, chunk, cuts):
             dm = parser.parse_delta(delta_text=text, delta_token_ids=ids, request=request,
                                     prompt_token_ids=list(prompt_ids), finished=last)
             if dm is None:
@@ -524,30 +510,33 @@ class Replayer:
         return {"reasoning": reasoning or "", "content": content or "",
                 "calls": [{"name": c.name, "arguments": c.arguments} for c in calls or []]}
 
-    def replay(self, body, prompt_ids, out_ids, finish_reason, chunks):
+    def server(self, body):
+        """(parser, request): the parser the server builds for a request with this body, after adjust_request."""
+        request = self.request(body)
+        kwargs = body.get("chat_template_kwargs") or {}
+        parser = self.server_cls(self.tok, request.tools, chat_template_kwargs=kwargs, model_config=None)
+        parser.adjust_request(request)
+        return parser, request
+
+    def engine(self, body):
+        """(ErgoParser alone, request)."""
         from vllm_ergo_xpu.parser import ErgoParser
 
+        request = self.request(body)
         kwargs = body.get("chat_template_kwargs") or {}
+        return ErgoParser(self.tok, request.tools, chat_template_kwargs=kwargs), request
 
-        def server():
-            request = self.request(body)
-            parser = self.server_cls(self._ptok, request.tools, chat_template_kwargs=kwargs, model_config=None)
-            parser.adjust_request(request)
-            return parser, request
-
+    def replay(self, body, prompt_ids, out_ids, finish_reason, chunks):
         res = {}
-        parser, request = server()
+        parser, request = self.server(body)
         res["stream"] = self.stream(parser, request, prompt_ids, out_ids, finish_reason, 1)
         res["responses_final"] = self.full(parser, request, prompt_ids, out_ids, finish_reason)
         for k in chunks:
             if k != 1:
-                res[f"stream/{k}"] = self.stream(*server(), prompt_ids, out_ids, finish_reason, k)
-        res["full"] = self.full(*server(), prompt_ids, out_ids, finish_reason)
-        request = self.request(body)
-        res["engine_stream"] = self.stream(ErgoParser(self._ptok, request.tools, chat_template_kwargs=kwargs),
-                                           request, prompt_ids, out_ids, finish_reason, 1)
-        res["engine_full"] = self.full(ErgoParser(self._ptok, request.tools, chat_template_kwargs=kwargs), request,
-                                       prompt_ids, out_ids, finish_reason)
+                res[f"stream/{k}"] = self.stream(*self.server(body), prompt_ids, out_ids, finish_reason, k)
+        res["full"] = self.full(*self.server(body), prompt_ids, out_ids, finish_reason)
+        res["engine_stream"] = self.stream(*self.engine(body), prompt_ids, out_ids, finish_reason, 1)
+        res["engine_full"] = self.full(*self.engine(body), prompt_ids, out_ids, finish_reason)
         return res
 
 

@@ -1,6 +1,6 @@
 """scripts/toolcall_probe.py classify on synthetic raw outputs, one per class, in the real tokenizer's ids, replayed
-through the `ergo` parsers as vLLM 0.26 serves them (issue #20). The strict xfails describe parser bugs these
-outputs show; they are left in the parser on purpose until node data decides the fix (README, docs/JOURNAL.md)."""
+through the `ergo` parsers as vLLM 0.26 serves them (issue #20). The parser bugs these outputs showed are tests;
+the strict xfails left are the ones not fixed yet (README, docs/JOURNAL.md)."""
 import http.server
 import importlib.util
 import json
@@ -48,21 +48,23 @@ def classify(replayer, prompt, out, finish="stop", chunks=(1,)):
     return an, res, {path: tp.judge(an, r) for path, r in res.items()}
 
 
-# class -> (output parts: text and <ctrlN> as N, finish reason, what `stream` and `full` lose today)
+# class -> (output parts: text and <ctrlN> as N, finish reason, what `stream` and `full` lose today). A turn that never
+# leaves reasoning and ends with <ctrl100> (no_ctrl2) answers with its reasoning (ERGO_PARSER_PROMOTE_REASONING, on by
+# default); one cut by max_tokens (truncated) doesn't.
 CASES = {
     "call": (["I'll run it.", 2, 3, CALL, 4, 100], "stop", [], []),
     "ctrl3_in_reasoning": ([3, HEAD, 2, TOY_027_ANSWER, 4, 100], "stop",
-                           ["call_lost", "call_in_content", "call_in_reasoning", "ctrl_text"],
-                           ["call_lost", "call_in_content", "call_in_reasoning", "ctrl_text"]),
+                           ["call_lost", "call_in_content", "call_in_reasoning"],
+                           ["call_lost", "call_in_content", "call_in_reasoning"]),
     "truncated": (["I should think about this for a while"], "length", ["no_answer"], ["no_answer"]),
-    "no_ctrl2": ([f"The output is mraws. {ANSWER}", 100], "stop", ["no_answer", "ctrl_text"], ["no_answer"]),
+    "no_ctrl2": ([f"The output is mraws. {ANSWER}", 100], "stop", [], []),
     "call_no_ctrl3": (["ok", 2, CALL, 4, 100], "stop", ["call_lost", "call_in_content"],
-                      ["call_lost", "call_in_content", "ctrl_text"]),
+                      ["call_lost", "call_in_content"]),
     "call_no_ctrl4": (["ok", 2, 3, CALL, 100], "stop", [], []),
     "bad_json": (["ok", 2, 3, CALL[:-1], 4, 100], "stop", ["call_garbled"], ["call_garbled"]),
     "multiple_calls": (["ok", 2, 3, CALL, 4, 3, CALL.replace("swarm", "forge"), 4, 100], "stop", [], []),
     "content": (["ok", 2, ANSWER, 100], "stop", [], []),
-    "other": (["ok", 2, "a", 0, "b", 100], "stop", [], ["ctrl_text"]),
+    "other": (["ok", 2, "a", 0, "b", 100], "stop", [], []),
 }
 
 
@@ -80,19 +82,20 @@ def test_each_class_and_what_the_server_makes_of_it(replayer, prompt, cls):
 
 def test_the_toy_027_answer_comes_back_exactly(replayer, prompt):
     """Job 9159761, toy-027: <ctrl3> opened the call in reasoning, <ctrl2> came after `"arguments":`. The
-    server streams the rest of the body as content: OpenClaude's answer, byte for byte, in its 31 tokens."""
+    server streams the rest of the body as content: OpenClaude's answer, byte for byte, in its 31 tokens. (The
+    server then also left `<ctrl3>` in the reasoning; it no longer does.)"""
     out = ids_of(replayer.tok, 3, HEAD, 2, TOY_027_ANSWER, 4, 100)
     assert len(out) == 31
     an, res, _ = classify(replayer, prompt, out)
     assert an["skeleton"] == "<3>~<2>~<4><100>" and an["flags"] == {"ctrl2_inside_call": 1}
-    assert res["stream"] == {"reasoning": "<ctrl3>" + HEAD, "content": TOY_027_ANSWER, "calls": []}
+    assert res["stream"] == {"reasoning": HEAD, "content": TOY_027_ANSWER, "calls": []}
     # The canonical tokenization puts `":{"` in one token: the split needs the model's own `":` `{"`.
     assert replayer.tok.encode(CALL) != ids_of(replayer.tok, HEAD, TOY_027_ANSWER)
 
 
-# ---- parser bugs, shown on synthetic outputs (strict: a fix must remove the marker) ----
+# ---- parser bugs, shown on synthetic outputs (strict xfails: a fix must remove the marker) ----
 
-LEAKS = {  # output -> paths of the server whose result holds control-token text the output never wrote as text
+LEAKS = {  # output -> paths of the server whose result held control-token text the output never wrote as text
     "ctrl3_ctrl4_in_reasoning": (["Let me run it.", 3, CALL, 4, 100], ("stream", "full")),
     "turn_ends_in_reasoning": (["The output is mraws.", 100], ("stream",)),
     "stray_ctrl4_in_content": (["ok", 2, CALL, 4, 100], ("full", "responses_final")),
@@ -100,33 +103,41 @@ LEAKS = {  # output -> paths of the server whose result holds control-token text
 }
 
 
-@pytest.mark.xfail(strict=True, reason="#20: the reasoning adapter runs with skip_tool_parsing, which keeps "
-                   "<ctrl3>/<ctrl4> and dropped tokens as text; ErgoParser alone drops them")
 @pytest.mark.parametrize("case, path", [(c, p) for c, (_, paths) in LEAKS.items() for p in paths])
 def test_no_control_token_text_reaches_a_field(replayer, prompt, case, path):
+    """The reasoning adapter ran with skip_tool_parsing, which keeps <ctrl3>/<ctrl4> and dropped tokens as text,
+    and the DelegatingParser answered with that text when the tool pass found no call. Each path now gives what
+    ErgoParser alone gives."""
     an, res, verdicts = classify(replayer, prompt, ids_of(replayer.tok, *LEAKS[case][0]))
     assert "ctrl_text" not in verdicts["engine_stream"] + verdicts["engine_full"]   # the engine itself is clean
     assert "ctrl_text" not in verdicts[path], res[path]
+    assert res[path] == res["engine_stream" if path == "stream" else "engine_full"]
 
 
-@pytest.mark.xfail(strict=True, reason="#20: after <ctrl2> the DelegatingParser hands the tool adapter the "
-                   "reasoning pass's content text but all the delta's ids: a <ctrl1> the reasoning pass consumed has "
-                   "ids and no text, so its anchor is deferred and the rest of the stream is misplaced")
 @pytest.mark.parametrize("chunk", [4, 5])
 def test_coalesced_deltas_parse_like_single_tokens(replayer, prompt, chunk):
-    """A busy server merges deltas. Reasoning reopened in content right after <ctrl2> (the parser's own
-    `<ctrl1>` rule) must parse the same in a merged delta: today "more" moves to content with a literal <ctrl2>."""
+    """A busy server merges deltas. Reasoning reopened in content right after <ctrl2> (the parser's own `<ctrl1>`
+    rule) must parse the same in a merged delta. It didn't: after <ctrl2> the DelegatingParser handed the tool
+    adapter the reasoning pass's content text, which lacked the <ctrl1> it consumed, with all the delta's ids, so
+    "more" moved to content with a literal <ctrl2> (chunk 4), or the first reasoning was replaced (chunk 5).
+    test_parser_splits checks any split of any output."""
     out = ids_of(replayer.tok, "r", 2, "a", 1, "more", 2, "b", 100)
     _, res, _ = classify(replayer, prompt, out, chunks=(1, chunk))
     assert res["stream"] == {"reasoning": "rmore", "content": "ab", "calls": []}
     assert res[f"stream/{chunk}"] == res["stream"]
 
 
-@pytest.mark.xfail(strict=True, reason="#20 (toy-027): a call opened in reasoning keeps its head in reasoning "
-                   "and streams its tail as content once <ctrl2> arrives; recovery is undecided")
-def test_a_call_split_by_ctrl2_does_not_become_the_answer(replayer, prompt):
-    _, _, verdicts = classify(replayer, prompt, ids_of(replayer.tok, 3, HEAD, 2, TOY_027_ANSWER, 4, 100))
-    assert "call_in_content" not in verdicts["stream"] + verdicts["full"]
+@pytest.mark.parametrize("parts", [[3, HEAD, 2, TOY_027_ANSWER, 4, 100], ["Let me run it.", 3, CALL, 4, 100]],
+                         ids=["toy-027", "call_in_reasoning"])
+def test_a_call_split_by_ctrl2_does_not_become_the_answer(replayer, prompt, parts, monkeypatch):
+    """toy-027 (job 9159761): a call opened in reasoning kept its head in reasoning and streamed its tail as content
+    once <ctrl2> arrived. With ERGO_PARSER_RECOVER=1 the <ctrl3> ends reasoning and opens the call, and the <ctrl2>
+    inside its body is dropped: every path gets the call. Off by default, where CASES holds: no node output had this
+    shape (0 of 2,137, job 9160006)."""
+    monkeypatch.setenv("ERGO_PARSER_RECOVER", "1")
+    _, res, verdicts = classify(replayer, prompt, ids_of(replayer.tok, *parts), chunks=(1, 2, 3, 5, 8))
+    assert all(v == [] for v in verdicts.values()), verdicts
+    assert res["stream"]["calls"] == [{"name": "Bash", "arguments": json.dumps(json.loads(CALL)["arguments"])}]
 
 
 # ---- the whole probe: run against a stub server that answers with real ids, then classify ----

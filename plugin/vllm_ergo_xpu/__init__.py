@@ -37,6 +37,7 @@ def _register_chat() -> None:
         RENDERER_REGISTRY.register("ergo", "vllm_ergo_xpu.renderer", "ErgoRenderer")
     ReasoningParserManager.register_lazy_module("ergo", "vllm_ergo_xpu.parser", "ErgoParserReasoningAdapter")
     ToolParserManager.register_lazy_module("ergo", "vllm_ergo_xpu.parser", "ErgoParserToolAdapter")
+    _compose_ergo_parser()
 
     class ErgoForCausalLMConfig(VerifyAndUpdateConfig):
         @staticmethod
@@ -46,6 +47,26 @@ def _register_chat() -> None:
                 model_config.tokenizer_mode = "ergo"
 
     MODELS_CONFIG_MAP.setdefault("ErgoForCausalLM", ErgoForCausalLMConfig)
+
+
+def _compose_ergo_parser() -> None:
+    """With `--reasoning-parser ergo`, the server's parser is ErgoDelegatingParser, which gives the reasoning adapter
+    the output's token ids when it parses a whole output (see parser.py). vLLM 0.26 composes every parser in
+    ParserManager.get_parser and has no hook for a model's own composition (main has KimiK3Parser and others), so
+    get_parser is wrapped, once."""
+    from vllm.parser.parser_manager import ParserManager
+
+    if getattr(ParserManager.get_parser, "ergo", False):
+        return
+    compose = ParserManager.get_parser   # bound to ParserManager
+
+    def get_parser(cls, *args, **kwargs):
+        from .parser import ergo_parser_class
+
+        return ergo_parser_class(compose(*args, **kwargs))
+
+    get_parser.ergo = True
+    ParserManager.get_parser = classmethod(get_parser)
 
 
 def register() -> None:
