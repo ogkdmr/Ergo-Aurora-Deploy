@@ -76,6 +76,14 @@ def test_checkout_mode_still_prepends_the_plugin():
     assert pp[0] == f"{REPO}/plugin"
 
 
+def test_node_sh_runs_ergo_python_when_set(plugin_less_python, tmp_path):
+    script = f"{REPO}/scripts/node.sh {tmp_path}/log -c 'import sys; print(sys.executable)'"
+    _zsh(script, ERGO_PYTHON=plugin_less_python)
+    assert (tmp_path / "log").read_text().splitlines() == [plugin_less_python, "### EXIT 0"]
+    _zsh(script)
+    assert "/frameworks/" in (tmp_path / "log").read_text()
+
+
 def _serve(python, **env):
     # MODEL=/nonexistent keeps the test short even if the guard regressed: `vllm serve` fails fast.
     return _zsh(f"{REPO}/scripts/serve_ergo.sh", timeout=120, ERGO_PYTHON=python, MODEL="/nonexistent", **env)

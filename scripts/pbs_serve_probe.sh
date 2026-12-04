@@ -30,6 +30,7 @@ PORT=${PORT:-8000}
 EXAFORGE=${EXAFORGE:-$HOME/postdoc/ExaForge}
 export no_proxy=localhost,127.0.0.1,.hsn.cm.aurora.alcf.anl.gov NO_PROXY=localhost,127.0.0.1,.hsn.cm.aurora.alcf.anl.gov
 source scripts/env.sh; rehash   # frameworks python for the probes
+unset ERGO_PYTHON   # installed mode comes only from the `installed` variant, never from the submitting shell
 step() { echo "### $1 $(date +%T)" | tee -a $S; }
 FAILED=()   # failed checks, over all variants
 fail() { echo "FAIL $1" | tee -a $S; FAILED+=("$1"); }

@@ -105,6 +105,17 @@ def test_job_fails_when_the_tests_fail(job):
     assert "FAIL pytest" in r.summary
 
 
+def test_job_runs_its_tests_from_the_checkout_even_with_ergo_python_set(job):
+    """The pytest step must not inherit installed mode from the shell that submitted the job."""
+    job.healthy_server()
+    job.script(job.repo / "scripts" / "probe_api.py", "print('PASS stub')\n")
+    job.script(job.repo / "tests" / "test_mode.py",
+               "import os\n\n\ndef test_checkout_mode():\n    assert 'ERGO_PYTHON' not in os.environ\n")
+    r = job.run(TESTS="1", ERGO_PYTHON="/nonexistent/python")
+    assert r.returncode == 0, r.summary + (job.repo / "logs" / "serve" / "1" / "tests.log").read_text()
+    assert "1 passed" in r.summary
+
+
 def test_job_refuses_a_server_that_was_already_running(job):
     """A server outside the job's session answers /health first: the job must not probe it."""
     port = free_port()
