@@ -357,3 +357,16 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
 - **Next:**
   - A 16-endpoint rerun with the defaults: the acceptance check, no leaked calls and no empty answers.
   - Porting the strict-thinking processor would stop both malformed shapes at sampling.
+
+## 2026-12-04: review fixes for PR #27 (branch `parser-fixes`)
+Copilot found three bugs in the #20 fixes. Each is fixed by its own commit, and each commit's regression test fails on the commit before it.
+- **Promotion ignored what the request asked** (P1).
+  - A turn cut by `max_tokens` while reasoning was promoted too.
+  - So was a turn whose request had `include_reasoning: false`, which then got its hidden reasoning back as the answer.
+  - Promotion now needs the turn to end with `<ctrl100>`/`<eos>` and the request to show reasoning.
+  - That needs the token ids non-streaming, but vLLM 0.26's `DelegatingParser.parse` drops the ids the serving code gives it (main's too). So `register()` wraps `ParserManager.get_parser`: with `--reasoning-parser ergo` it returns `ErgoDelegatingParser`, whose `parse()` hands the reasoning adapter the ids. This is upstream's own pattern of model-specific compositions (`KimiK3Parser`), for which 0.26 has no hook.
+  - The streaming reasoning pass sees the request only in `get_streaming_fallback_content`, which the DelegatingParser calls just before `finish_streaming`.
+  - Job 9160006's 5 `no_ctrl2` turns ended with `<ctrl100>`: still promoted, on every path.
+- **Recovery dropped typed text** (P2). With `ERGO_PARSER_RECOVER=1`, a `<ctrl2>` the model typed in an argument was dropped non-streaming. The non-streaming reasoning pass now reads the ids. Any pass without them (the tool pass re-parses text) runs without the recovery's rules.
+- **A call named `123` failed the request** (P2), even with `tool_choice: "none"`: vLLM built a `FunctionCall` from it, which raised. A name that is not a string is now no call, and the reasoning pass applies `tool_choice: "none"` before it builds any call.
+- **Tests:** frameworks 393 passed, 29 skipped; CPU CI 95 passed, 18 skipped. The node corpus replays clean in full (`ERGO_NODE_CORPUS=all`).
