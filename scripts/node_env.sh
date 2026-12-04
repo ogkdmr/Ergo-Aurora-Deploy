@@ -3,12 +3,13 @@
 REPO=${REPO:-${0:A:h:h}}
 source $REPO/scripts/env.sh; rehash
 # ERGO_PYTHON=<env>/bin/python uses a pip-installed plugin from that env instead of this
-# checkout (see README "Install the plugin"). Then no plugin checkout may be on PYTHONPATH:
-# drop every inherited entry that contains a vllm_ergo_xpu package (keeping the rest).
+# checkout (see README "Install the plugin"). Then drop the inherited PYTHONPATH entries that
+# resolve to this checkout's plugin/ and keep all others, which may hold packages the env needs.
+# serve_ergo.sh then verifies that the plugin really comes from that env (scripts/check_plugin.py).
 if [[ -n $ERGO_PYTHON ]]; then
   typeset -a _ergo_keep=()
   for _p in ${(s.:.)PYTHONPATH}; do
-    [[ -f $_p/vllm_ergo_xpu/__init__.py ]] || _ergo_keep+=($_p)
+    [[ ${_p:A} == ${REPO:A}/plugin ]] || _ergo_keep+=($_p)
   done
   export PYTHONPATH=${(j.:.)_ergo_keep}
   [[ -z $PYTHONPATH ]] && unset PYTHONPATH

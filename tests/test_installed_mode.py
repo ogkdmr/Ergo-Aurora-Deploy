@@ -59,10 +59,16 @@ def installed_python(tmp_path_factory):
     return str(python)
 
 
-def test_installed_mode_drops_checkout_from_inherited_pythonpath():
-    pp = _pythonpath_after_node_env(PYTHONPATH=f"{REPO}/plugin:/tmp/keep-me", ERGO_PYTHON="/nonexistent/python")
-    assert f"{REPO}/plugin" not in pp
-    assert "/tmp/keep-me" in pp
+def test_installed_mode_drops_only_this_checkouts_plugin_dir(tmp_path):
+    """Entries that resolve to <repo>/plugin go, also through a symlink or with a trailing slash. All
+    others stay, even a shared directory that has a vllm_ergo_xpu package next to the env's others."""
+    (tmp_path / "link").symlink_to(REPO / "plugin")
+    shared = tmp_path / "shared"
+    (shared / "vllm_ergo_xpu").mkdir(parents=True)
+    (shared / "vllm_ergo_xpu" / "__init__.py").write_text("")
+    pp = _pythonpath_after_node_env(PYTHONPATH=f"{tmp_path}/link:{REPO}/plugin/:{shared}:/tmp/keep-me",
+                                    ERGO_PYTHON="/nonexistent/python")
+    assert pp == [str(shared), "/tmp/keep-me"]
 
 
 def test_checkout_mode_still_prepends_the_plugin():
