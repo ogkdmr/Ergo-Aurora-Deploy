@@ -21,7 +21,8 @@ the number of local routes. They are grouped by local expert in expert order: ex
 unpermuted_row_to_permuted_row holds a local route's row and -1 for a route to another rank's expert. The grouped
 GEMMs write the same rows; rows [total, T*K) are torch.empty garbage by design. `validate_remap` checks that
 bookkeeping: each local route has its own row inside its expert's segment, every row in [0, total) is hit exactly
-once, and rows_per_expert counts the routes. A duplicate row is what a remap race would leave.
+once, and rows_per_expert counts the routes. A duplicate row is what a remap race would leave. Bookkeeping that
+fails is reported, then stops the forward pass with a RuntimeError, before the grouped GEMMs and the gather use it.
 
 ERGO_NAN_REPLAY=1 also reruns each local (collective-free) kernel on the same inputs and compares the two outputs bit
 for bit. A mismatch means a kernel read memory it does not own or raced; that corrupts finite values too.
@@ -250,7 +251,8 @@ class Checker:
     def check_remap(self, layer, routes: Routes, hidden_states, remapped) -> int:
         """moe.remap: remap's bookkeeping (validate_remap), each local route's row against its token's hidden state,
         and the rows it wrote. Returns the number of rows written, also set as routes.total: 0 if the validation
-        itself failed (then nothing about this layer's permuted rows is trusted, and they are not checked)."""
+        itself failed (then nothing about this layer's permuted rows is trusted, and they are not checked). Invalid
+        bookkeeping is reported, then raises RuntimeError: the grouped GEMMs and the gather would index with it."""
         if self.skip or self.replaying:
             return remapped.shape[0]
         try:
@@ -275,6 +277,9 @@ class Checker:
         except Exception as e:
             self.log.error("ERGO_NAN #%d report failed at %s: %s: %s", self.reports, self._where(layer, "moe.remap"),
                            type(e).__name__, e)
+        if errors:   # an XPU kernel handed these counts and rows may read and write past its buffers
+            raise RuntimeError(f"ERGO_NAN: remap bookkeeping invalid at {self._where(layer, 'moe.remap')} in forward "
+                               f"pass {self.passes}: {errors}; stopped before the grouped GEMMs and the gather")
         self.check(layer, "moe.remap", {"remapped": remapped[:routes.total]}, inputs={"hidden_states": hidden_states},
                    routes=routes, rows="permuted")
         return routes.total

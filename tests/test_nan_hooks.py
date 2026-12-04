@@ -178,13 +178,15 @@ def test_a_nan_from_gemm2_is_reported_at_its_layer_site_token_and_routes(kernels
     assert "site=moe.remap" not in text and "site=moe.gemm1" not in text   # garbage past the written rows is ignored
 
 
-def test_a_duplicate_remap_row_is_reported(kernels, on, caplog):
+def test_a_duplicate_remap_row_is_reported_and_stops_the_moe_before_its_gemms(kernels, on, caplog):
     def race(kw):
         u2p = kw["unpermuted_row_to_permuted_row"]
         u2p[1, 1] = u2p[1, 0]   # token 1: experts 4 and 5, two segments, one row
 
     kernels.corrupt["remap"] = race
-    fused_moe()(*moe_inputs())
+    with pytest.raises(RuntimeError, match=f"remap bookkeeping invalid at layer={LAYER} site=moe.remap"):
+        fused_moe()(*moe_inputs())
+    assert [name for name, _ in kernels.calls] == ["remap"]   # no GEMM or gather got the bad bookkeeping
     text = errors(caplog)
     assert f"remap bookkeeping invalid in forward pass 1 (5 tokens, positions 100..104): layer={LAYER} " \
            "site=moe.remap pp=0 tp=3" in text

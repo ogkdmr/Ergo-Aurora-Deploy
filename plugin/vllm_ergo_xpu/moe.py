@@ -85,7 +85,7 @@ class ErgoXpuFusedMoe:
             total_experts_num=m.total_experts_num,
             local_experts_num=m.local_experts_num,
         )
-        if nan_check.ENABLED:  # remap writes rows [0, total) only (see nan_check)
+        if nan_check.ENABLED:  # remap writes rows [0, total) only; invalid bookkeeping raises (see nan_check)
             routes = self._routes = nan_check.Routes(topk_ids, topk_weights, m.expert_map,
                                                      rows_per_expert, unperm_to_perm)
             total = nan_check.check_remap(self.layer_id, routes, hidden_states, remapped)

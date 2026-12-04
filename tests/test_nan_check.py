@@ -412,13 +412,18 @@ def test_check_remap_reports_a_failed_validation_instead_of_raising(log, monkeyp
     assert "layer=4 site=moe.remap pp=1 tp=2" in line and "RuntimeError: device-side assert" in line
 
 
-def test_check_remap_reports_counts_past_the_capacity(log):
+def test_check_remap_reports_counts_past_the_capacity_then_stops_the_pass(log):
+    """Copilot (PR #25): clamping total protected the checks' slices only; the grouped GEMMs still got the count 3
+    for 1 allocated row, and the gather the row 2. Invalid bookkeeping is reported, then raises before them."""
     one = torch.tensor([[0]], dtype=torch.int32)
     routes = Routes(one, torch.ones(1, 1), torch.tensor([0], dtype=torch.int32), torch.tensor([3], dtype=torch.int32),
                     torch.tensor([[2]], dtype=torch.int32))
     c = checker()
     c.begin_pass()
-    assert c.check_remap(4, routes, torch.ones(1, H), torch.ones(1, H)) == 1
+    with pytest.raises(RuntimeError, match=r"remap bookkeeping invalid at layer=4 site=moe.remap pp=1 tp=2 in "
+                                           r"forward pass 1: .*'bad_counts': 1.*stopped before the grouped GEMMs"):
+        c.check_remap(4, routes, torch.ones(1, H), torch.ones(1, H))
+    assert routes.total == 1
     text = "\n".join(errors(log))
     assert "remap bookkeeping invalid" in text and "sum(rows_per_expert) 3 for 1 rows" in text
     assert "'bad_counts': 1" in text and "route (token 0, k 0): expert 0, local expert 0, row 2" in text
@@ -431,8 +436,9 @@ def test_check_remap_reports_a_duplicate_row_with_its_routes(log):
     routes = Routes(ids, torch.rand(T, K), emap, rpe, u2p)
     c = checker()
     c.begin_pass()
-    total = c.check_remap(11, routes, x, remapped)
-    assert total == routes.total == int(rpe.sum())
+    with pytest.raises(RuntimeError, match="remap bookkeeping invalid"):
+        c.check_remap(11, routes, x, remapped)
+    assert routes.total == int(rpe.sum())
     text = "\n".join(errors(log))
     assert "remap bookkeeping invalid in forward pass 1: layer=11 site=moe.remap pp=1 tp=2" in text
     assert "'duplicates': 1" in text and f"rows hit by more than one route: [{int(u2p[2, 0])}]" in text
