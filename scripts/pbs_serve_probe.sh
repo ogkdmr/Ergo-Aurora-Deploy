@@ -22,7 +22,9 @@
 #   installed (serve with a pip-installed plugin from ERGO_VENV, default ~/.venvs/ergo-plugin) |
 #   quality_bf16 / quality_fp8 (#7, #17, #6: prefill TTFT at PREFILL_LENS, the quality run, then the needle
 #   grid NEEDLE_LENGTHS x NEEDLE_DEPTHS; ERGO_MAX_MODEL_LEN defaults to 131072) | quality_torch (the quality
-#   run on the torch path, ERGO_TRITON=0) | quality (= quality_bf16 quality_fp8: 35-45 min; pass AGENTS=0).
+#   run on the torch path, ERGO_TRITON=0) | quality (= quality_bf16 quality_fp8: 35-45 min; pass AGENTS=0) |
+#   needle_long (the needle grid alone at ERGO_MAX_MODEL_LEN, default Ergo's full 1048576; e.g.
+#   NEEDLE_LENGTHS=256k,512k,1000k NEEDLE_DEPTHS=0.5 NEEDLE_TIMEOUT=2700).
 #   A quality variant compares its run with the baseline run QUALITY_BASE (default: this job's
 #   quality_bf16), which runs twice for the run-to-run noise floor unless QUALITY_NOISE=0.
 # Results: logs/serve/<jobid>/<variant>/ (summary.txt at the top level first).
@@ -272,6 +274,8 @@ for v in $VARIANTS; do
     quality_bf16) ERGO_GRAPHS=0; EXTRA=(); STEPS="prefill needle quality"; VENV=($QLEN);;   # also the baseline
     quality_fp8)  ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8); STEPS="prefill needle quality"; VENV=($QLEN);;
     quality_torch) ERGO_GRAPHS=0; EXTRA=(); STEPS="quality"; VENV=($QLEN ERGO_TRITON=0);;  # Triton vs torch ops
+    needle_long)  ERGO_GRAPHS=0; EXTRA=(); STEPS="needle"   # largest single context (#7): Ergo's full 1M
+                  VENV=(ERGO_MAX_MODEL_LEN=${ERGO_MAX_MODEL_LEN:-1048576});;   # e.g. NEEDLE_LENGTHS=256k,512k,1000k
     *) fail "unknown variant $v"; continue;;
   esac
   export ERGO_GRAPHS
