@@ -359,6 +359,18 @@ failing the job; failed requests fail it.
 The verdict's limits are still the provisional ones (mean |Δlogprob| ≤ max(0.05, 2× the floor), and no more wide flips
 than 2× the floor's), until that noise is understood.
 
+**Against transformers' Ergo** (#6): `qsub -A <project> -v VARIANTS=hfref,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh`
+(~35 min).
+- Before any server starts, `scripts/hf_reference_logits.py` runs the real checkpoint through transformers' own Ergo
+  modules, one layer at a time on tile 0. It uses the `~/.venvs/ergo-ref` venv (transformers 5.26.0; recipe in
+  `tests/reference/test_hf_forward.py`).
+- Then two servers get the same token ids as prompt-logprob requests: one with the plugin's BF16 logits, one with FP32
+  logits (`--hf-overrides '{"head_dtype":"float32"}'`).
+- `summary.txt` gives top-1 agreement and |Δlogprob| per prompt and overall.
+
+`docs/reference_audit.md` lists every difference between the two implementations, and the CPU tests that cover each
+(`tests/reference/`).
+
 ## Gotchas
 
 - The `vllm_env` conda env under `FRAME-IDP/.../miniforge3/envs` is empty. Use `module load frameworks` (2026.1.0: vLLM
