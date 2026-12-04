@@ -292,3 +292,68 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
   - Run it on a debug node.
   - Read the class rates, per harness and turn, and the control-token examples.
   - Then decide between a parser fix and a tolerant recovery. If `<ctrl3>` in reasoning ends reasoning and starts a call, the call must also drop a `<ctrl2>` that falls inside its body, which toy-027 had.
+
+## 2026-12-04: the #20 parser fixes, checked on job 9160006's 2,137 outputs (branch `parser-fixes`)
+- **Why:** the probe (above) found parser bugs on synthetic outputs. Job 9160006 then sampled 2,137 real outputs of its six requests at 1.0 / 0.99: 1,007 calls, 1,123 answers and 7 malformed outputs.
+  - **5 turns that never closed reasoning,** 1.4% of Codex's answer turns. Each is the answer itself, written without the empty `<ctrl1><ctrl2>` block that well-formed answers open with. This is Codex's "no last agent message".
+  - **1 call without `<ctrl3>`,** and without its name too: `{"command":...}<ctrl4>`.
+  - **1 body missing a quote:** `{"name":"exec_command",arguments":...}`.
+  - **0 of toy-027's shape.**
+- **Where the fixes live:** the server composes two ErgoParser adapters with vLLM's DelegatingParser. The reasoning adapter parses until reasoning ends and the tool adapter parses the rest. The fixes make that composition give what ErgoParser alone gives. They are all in the plugin (`parser.py`, `tokenizer.py`) and patch no vLLM code; where vLLM forces a behaviour, the plugin works around it.
+- **Commits**, each with its tests (both suites run before each):
+  1. **Pin well-formed turns** (`tests/chat/data/parser_golden.json`): 53 turns × 9 paths, made with the unchanged parser. It holds the tests/chat corpus and seeded synthetic turns: thinking on and off, 0–3 calls, `<ctrl100>`/`<eos>`/max_tokens, tool_choice none.
+  2. **No control-token text in reasoning or content** (7 strict xfails pass).
+     - Streaming: the engine ignores `skip_tool_parsing` while reasoning.
+     - Non-streaming: the reasoning pass parses with the whole grammar and hands the tool pass the content plus only the calls it found, as `<ctrl3>{body}<ctrl4>`.
+  3. **Merged deltas parse as single tokens** (2 strict xfails pass). The streaming reasoning pass hands the tool pass the raw rest of the delta, and `extract_content_ids` gives the ids after the *first* `<ctrl2>`, so text and ids match. Two vLLM behaviours forced workarounds:
+     - **One pass's reasoning is kept, not both:** in the handoff delta the DelegatingParser keeps only one pass's reasoning (`r<ctrl2>a<ctrl1>more` lost `r`). The tool adapter now holds its first delta's reasoning for one delta.
+     - **Text after a call:** 0.26's `_events_to_delta` put text deferred after a call before the delta's earlier text (main fixed that), and never sent what was left after the last delta. Content after a call was lost non-streaming.
+
+     The property test (`test_parser_splits.py`, hypothesis) draws free and turn-shaped outputs and requires that each give the same result through all of these, on the server and on ErgoParser alone:
+     - any random split into deltas;
+     - one token per delta;
+     - one delta for the whole output;
+     - non-streaming;
+     - Responses' final parse.
+
+     It fails the fix-1 parser from random examples alone. It passes 4,000 derandomized and 10,000 random examples.
+  4. **A call body that is JSON but not an object** (`""`, `[...]`, `null`) raised AttributeError out of the engine and failed the request. The random property run found it.
+  5. **Construction cost:**
+     - The tokenizer builds its vocab, special lists and `max_chars_per_token` once and shares them.
+     - Each parser engine is a copy of a prototype built once per tokenizer and config.
+     - CPU medians: `get_vocab()` 3.4–4.0 ms → 0.0002 ms, `max_chars_per_token` 8.9 ms → 0.0001 ms, a DelegatingParser 8.8–9.0 → 0.033 ms (about 270×).
+     - A streamed chat request builds three DelegatingParsers (serving, the renderer's `adjust_request`, the stream generator), which cost 32–38 ms and now 0.1 ms.
+  6. **A turn that never leaves reasoning answers with it.**
+     - `ERGO_PARSER_PROMOTE_REASONING`, on by default. Non-streaming (and Responses' `response.completed`) moves the text to `content`. A stream has sent it as reasoning already, so it sends it again as content at the end; holding reasoning back could leave a stream silent for minutes.
+     - Not promoted: a turn with content, with a call, or with call markup in its reasoning (that would turn a call's JSON into the answer).
+     - Cut by max_tokens counts too: the non-streaming parse has no token ids to tell a stop from a cut.
+  7. **`ERGO_PARSER_RECOVER=1`, off by default:** a `<ctrl3>` while reasoning ends reasoning and opens the call, and control tokens inside a body are dropped. toy-027's output comes out as its Bash call on every path; the former strict xfail is a test with the flag on.
+  8. **The node corpus as a test** (`tests/chat/data/node_9160006.jsonl.gz`, 1,454 distinct outputs, 80 KB). The test checks that the classes match the node run's, and that each replayed output loses exactly what its class allows. `ERGO_NODE_CORPUS=all` replays all of them.
+- **Job 9160006 replayed on CPU, before → after** (`toolcall_probe.py classify`; stream / non-streaming):
+  - no_ctrl2: 5 no_answer, with control text in the stream / 5 no_answer → ok / ok.
+  - call_no_ctrl3: ok / ctrl_text → ok / ok.
+  - bad_json: garbled → garbled.
+  - The 2,130 calls and answers: ok → ok.
+  - Codex turn 2 got an answer 351 → 356 times of 356. The other requests are unchanged.
+  - `ERGO_PARSER_RECOVER=1` gives the same counts: no output had toy-027's shape.
+- **Upstream** (vLLM main and transformers main, read on 2026-12-04):
+  - **vLLM main's Ergo parser has our transitions,** and its DelegatingParser has the same handoff and the same reasoning merge.
+    - By its code, its engine now drops stray `<ctrl0>`, `<ctrl100>` and `<ctrl4>` even under `skip_tool_parsing`, but still keeps a `<ctrl3>` written while reasoning as reasoning text.
+    - It recovers neither case.
+  - **Upstream prevents both cases at sampling instead.** It serves Ergo with `ErgoStrictThinkingLogitsProcessor`: while reasoning, `<ctrl2>` is the only special id the model may sample, and not as the first token. That rules out toy-027's `<ctrl3>` and a turn that ends inside reasoning. The plugin doesn't port it; promotion and recovery stand in for it.
+  - **Other parsers on a missing end marker:** Qwen3, DeepSeek-R1 and gpt-oss leave the turn as reasoning only. NemotronV3 promotes the way commit 6 does, but only when the request asks (`force_nonempty_content`, or thinking off).
+  - **transformers:**
+    - 5.14.1, the frameworks version, can't load the checkpoint's `response_template` (unknown key `join`).
+    - Main parses with it and recovers nothing: control tokens stay as text.
+- **Tests:** frameworks 383 passed and 29 skipped; CPU CI 95 passed and 18 skipped (the chat modules skip without vLLM). The 10 strict xfails are now passing tests, and none are left.
+- **Not fixed:**
+  - Responses usage still reports 0 reasoning tokens.
+  - A call body that is not valid JSON streams with empty arguments but parses with its raw body (vLLM's engine). The node's missing-quote body is one.
+  - The non-streaming parse reads text only, because the DelegatingParser gives the passes no token ids. Typed `<ctrlN>` text then counts as a control token there: a call in content, dropped in reasoning.
+  - Whitespace-only content next to calls is dropped non-streaming only.
+  - With `--reasoning-parser ergo` alone (no `--enable-auto-tool-choice`), vLLM passes content after reasoning through raw.
+  - A control token inside a call body is argument text unless `ERGO_PARSER_RECOVER=1`.
+  - The three vLLM behaviours above, the reasoning merge, the deferred-text order and the last-`<ctrl2>` content ids, are worth reporting upstream.
+- **Next:**
+  - A 16-endpoint rerun with the defaults: the acceptance check, no leaked calls and no empty answers.
+  - Porting the strict-thinking processor would stop both malformed shapes at sampling.
