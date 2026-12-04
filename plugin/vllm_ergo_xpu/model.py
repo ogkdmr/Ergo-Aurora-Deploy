@@ -80,9 +80,9 @@ class ErgoAttention(nn.Module):
                             replay=partial(self._qk_norm_rope, positions, qkv))
         with scope("attn_core"):
             o = self.attn(q, k, v)
-        if nan_check.ENABLED:
+        if nan_check.ENABLED:  # never replayed: the op writes K and V into the KV cache, and a rerun would
+            # overwrite this step's write, hiding a faulty one and changing later steps
             nan_check.check(self.layer_id, "attn.core", {"o": o}, inputs={"q": q, "k": k, "v": v},
-                            replay=partial(self.attn, q, k, v),
                             extra=partial(nan_check.kv_cache_report, self.attn),
                             note="attention also reads the KV cache, scanned below")
         with scope("attn_wo_allreduce"):

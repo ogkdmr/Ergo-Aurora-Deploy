@@ -165,6 +165,21 @@ def test_a_failure_reruns_the_stage_and_says_whether_it_reproduces(log):
     assert "gemm1_out has 1 non-finite, at the same elements (deterministic from these inputs)" in text
 
 
+def test_a_report_scans_state_before_the_stage_is_rerun(log):
+    """`extra` describes state (the KV cache) as the failing step left it: it runs before any replay."""
+    state = {"bad": 1}
+
+    def rerun():
+        state["bad"] = 0
+        return torch.ones(1, 2)
+
+    c = checker()
+    c.begin_pass()
+    c.check(1, "attn.core", {"o": torch.tensor([[NAN, 1.0]])}, replay=rerun,
+            extra=lambda: [f"state bad={state['bad']}"])
+    assert "state bad=1" in "\n".join(errors(log))
+
+
 def test_replay_mode_compares_every_stage_bit_for_bit(log):
     out = torch.randn(4, 3)
     runs = iter([out.clone(), out.clone()])

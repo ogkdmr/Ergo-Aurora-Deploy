@@ -198,9 +198,11 @@ class Checker:
         """Check a stage's outputs ({name: tensor}, sliced to the rows its kernel wrote): finite, the per-row `valid`
         masks ({name: bool [rows]}) all true and, in replay mode, bit-identical to `replay()`. `rows` says what dim 0
         indexes: "tokens", "permuted" (remap's rows, mapped to tokens through `routes`) or "other". Only after a
-        failure: `inputs` are checked, `replay` reruns the stage (a local kernel, never a collective), `extra`
-        returns more report lines and `note` qualifies a NaN that first appears here. `replay` may return a dict, a
-        tensor or a tuple (see _replay). True if the outputs are finite and valid."""
+        failure: `inputs` are checked, `extra` returns more report lines (a scan of state the stage wrote, taken
+        before any rerun), `replay` reruns the stage and `note` qualifies a NaN that first appears here. A replay must
+        be a pure, local kernel: never a collective (a rerun on one rank hangs the others) and never one that writes
+        persistent state such as the KV cache (a rerun would overwrite the write under test). It may return a dict,
+        a tensor or a tuple (see _replay). True if the outputs are finite and valid."""
         if self.skip:
             return True
         outputs = {k: v for k, v in outputs.items() if v is not None}
@@ -369,6 +371,8 @@ class Checker:
         else:
             lines.append(f"NaN first appears at {site}: " + ("its inputs are finite" if ins else "no inputs checked")
                          + (f" ({note})" if note else ""))
+        if extra is not None:   # state as the failing step left it: before any rerun
+            lines += extra()
         if replay is not None:
             again = again if again is not None else self._replay(layer, site, replay, outputs)
             for k in [k for k in bad if again is not None and k in again]:
@@ -381,8 +385,6 @@ class Checker:
                     lines.append(f"replay of {site} on the same inputs: {k} has {s2['count']} non-finite, "
                                  + ("at the same elements (deterministic from these inputs)" if same else
                                     "at other elements (nondeterministic kernel)"))
-        if extra is not None:
-            lines += extra()
         lines += self._dump(n, layer, site, outputs, inputs, routes, first["rows"], tokens)
         self._emit(n, lines)
 

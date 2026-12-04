@@ -293,3 +293,39 @@ def test_a_nan_entering_the_residual_stream_points_upstream(kernels, on, caplog)
     text = errors(caplog)
     assert f"layer={LAYER} site=residual_norm.attn pp=0 tp=3" in text
     assert "came from upstream of residual_norm.attn: input residual_in is already non-finite" in text
+
+
+class StatefulAttention:
+    """A stand-in for vLLM's Attention: like it, each call writes this step's K into its KV cache, then it returns q.
+    With `nan_first`, the first call writes NaN into the cache and returns a NaN row: a faulty first write."""
+
+    def __init__(self, nan_first=False):
+        self.kv_cache = torch.zeros(4, T, NKV * D)
+        self.calls, self.nan_first = 0, nan_first
+
+    def __call__(self, q, k, v):
+        self.calls += 1
+        faulty = self.nan_first and self.calls == 1
+        self.kv_cache[0] = NAN if faulty else k.float()
+        o = q.clone()
+        if faulty:
+            o[2, 1] = NAN
+        return o
+
+
+def test_attention_runs_once_per_forward_even_with_replays(kernels, on, caplog):
+    """The attention op writes the KV cache, so a rerun would overwrite the first write: it is never replayed."""
+    on.replay_all = True
+    a = attention(StatefulAttention())
+    a(torch.arange(T), torch.randn(T, H).bfloat16())
+    assert a.attn.calls == 1 and not errors(caplog)
+
+
+def test_a_faulty_kv_write_is_scanned_as_written(kernels, on, caplog):
+    """A report scans the KV cache as the failing step left it, and nothing reruns the op to overwrite it."""
+    a = attention(StatefulAttention(nan_first=True))
+    a(torch.arange(T), torch.randn(T, H).bfloat16())
+    text = errors(caplog)
+    assert f"layer={LAYER} site=attn.core pp=0 tp=3" in text
+    assert f"KV cache (4, {T}, {NKV * D}) torch.float32: {T * NKV * D} non-finite values" in text
+    assert a.attn.calls == 1 and int(torch.isnan(a.attn.kv_cache).sum()) == T * NKV * D

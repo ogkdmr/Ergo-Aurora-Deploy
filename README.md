@@ -374,7 +374,8 @@ Job 9159870 got HTTP 400 `Out of range float values are not JSON compliant: nan`
   routes, and whether the site's inputs were finite. Every line starts with `ERGO_NAN`. Each check syncs, so serve
   eagerly. Off, nothing runs: the call sites are `if` guards.
 - **`ERGO_NAN_REPLAY=1`** also reruns each local kernel on the same inputs and compares bit for bit, which catches
-  races and reads of unowned memory that leave finite garbage. **`ERGO_NAN_DUMP=<dir>`** saves a small `.pt` per
+  races and reads of unowned memory that leave finite garbage. Collectives and the attention op are never rerun: a
+  rerun on one rank would hang the others, and attention writes the KV cache. **`ERGO_NAN_DUMP=<dir>`** saves a small `.pt` per
   report.
 - **`scripts/nan_probe.py run <url> --out nan.jsonl --passes c16x2,c1x1`** sends the quality prompt set in passes (16
   at once twice, then one at a time) and counts the NaN responses per prompt and pass. **`reports serve.log
