@@ -34,9 +34,10 @@ s: there turns still start, so the load stays steady while the measured turns fi
 At the budget every request in flight is cut (its connection is closed, so vLLM aborts it). A measured turn cut that
 way is censored: its TTFT and its decode speed so far still count, its length does not. Cut before its first
 token, its TTFT counts as its wait so far (ttft_censored_s), a lower bound, and so are the TTFT statistics that it
-could raise (lower_bound in the level row, a "≥" in the table). Before each level the server must go idle (running +
-waiting = 0, for at most --settle s). A first request to each endpoint absorbs the Triton JIT compiles
-(--no-jit-warmup skips it).
+could raise (lower_bound in the level row, a "≥" in the table). Cut inside a tool call, whose arguments Ergo's
+parser sends whole, it generated tokens that no chunk counted: its decode speed is unknown (decode_censored). Before
+each level the server must go idle (running + waiting = 0, for at most --settle s). A first request to each endpoint
+absorbs the Triton JIT compiles (--no-jit-warmup skips it).
 
 Per turn (JSONL rows of kind "turn"): TTFT (the first streamed chunk that carries generated text), decode tok/s
 ((completion_tokens - k) / (last chunk - TTFT), where k is the tokens in that first chunk by the continuous usage
@@ -606,6 +607,18 @@ class Reply:
             self.attribute(self.usage.get("completion_tokens", 0) - self.counted, 0, 0)
 
     @property
+    def open_call(self):
+        """Whether the last tool call's arguments are incomplete. A parser that sends them whole (Ergo's) sends no chunk
+        while they are generated: the tokens since the last chunk are then unknown."""
+        if not self.calls:
+            return False
+        try:
+            json.loads(self.calls[max(self.calls)]["arguments"])
+        except ValueError:
+            return True
+        return False
+
+    @property
     def reasoning_text(self):
         return "".join(self.reasoning)
 
@@ -783,10 +796,11 @@ def run_turn(lv, s, turn):
         p = c.reply
         if p is None or p.ttft is None:   # cut before its first token: its TTFT is longer than its wait
             rec["ttft_censored_s"] = round(c.waited, 3)
-        elif p.continuous:
+        elif p.continuous:   # cut inside a tool call, it generated more than it streamed: its decode is censored
             k = p.first_tokens or 1
             rec.update(ttft_s=round(p.ttft, 3), last_s=round(p.last, 3), completion_tokens=p.counted,
-                       decode_tok_s=decode_rate(p.counted, k, p.ttft, p.last), prompt_tokens=p.prompt_tokens)
+                       decode_tok_s=None if p.open_call else decode_rate(p.counted, k, p.ttft, p.last),
+                       decode_censored=p.open_call, prompt_tokens=p.prompt_tokens)
         return {**rec, "status": "cut"}, []
     except Exception as e:  # report, keep the level going
         return {**rec, "status": "error", "error": f"{type(e).__name__}: {e}"[:400]}, []
@@ -1041,7 +1055,8 @@ def summarize(lv, pollers, t_run):
             "agg_tok_s": window_tokens(recs, w0, w1) / (w1 - w0) if w1 > w0 else None,
             "agg_tok_s_server": m["generated"] / (w1 - w0) if m["generated"] is not None and w1 > w0 else None,
             "ttft": censored_dist([r["ttft_s"] for r in timed], waiting),
-            "decode": dist([r["decode_tok_s"] for r in timed], (0.1, 0.5, 0.9)),
+            "decode": {**dist([r["decode_tok_s"] for r in timed], (0.1, 0.5, 0.9)),
+                       "censored": sum(r.get("decode_censored", False) for r in timed)},
             "prompt": dist([r["prompt_tokens"] for r in timed], (0.5, 1.0)),
             "completion_mean": mean_of(done, "completion_tokens"),
             "reasoning_mean": mean_of(done, "reasoning_tokens"), "reply_mean": mean_of(done, "reply_tokens"),

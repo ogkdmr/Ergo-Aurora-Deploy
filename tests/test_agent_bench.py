@@ -245,7 +245,8 @@ class FakeVllm(http.server.BaseHTTPRequestHandler):
     while its prefix-cache lookup counters count every request a second time, as a miss: vLLM looks a request up again
     at each step it waits for KV space. `metrics` is the per-request timing block of the final usage chunk.
     `fail` holds the chat request numbers (from 1) that get HTTP 500; `status` fails them all. Those in `stall` get no
-    answer for 20 s, as requests queued past the budget."""
+    answer for 20 s, as requests queued past the budget. With `whole_args`, as from Ergo's parser, a call's arguments
+    come whole once generated: no chunk streams meanwhile."""
 
     protocol_version = "HTTP/1.0"
 
@@ -293,7 +294,10 @@ class FakeVllm(http.server.BaseHTTPRequestHandler):
         events = [("role", "")] + [("reasoning", f"r{i} ") for i in range(sv.reasoning if thinking else 0)]
         if sv.tool:
             arguments = sv.tool_args
-            events += [("call", None)] + [("args", arguments[i:i + 7]) for i in range(0, len(arguments), 7)]
+            pieces = [arguments[i:i + 7] for i in range(0, len(arguments), 7)]
+            if sv.whole_args:   # the tokens of all but the last piece are held back: "" sends no chunk
+                pieces = [""] * (len(pieces) - 1) + [arguments]
+            events += [("call", None)] + [("args", x) for x in pieces]
         else:
             events += [("content", f"c{i} ") for i in range(sv.content)]
         budget = body["max_tokens"]
@@ -310,6 +314,9 @@ class FakeVllm(http.server.BaseHTTPRequestHandler):
             self.chunk({"delta": {"role": "assistant", "content": ""}}, 0 if continuous else None, len(tokens))
             time.sleep(sv.delay)
             for i, (kind, text) in enumerate(generated, 1):
+                if kind == "args" and not text:
+                    time.sleep(sv.itl)
+                    continue
                 delta = {"call": {"tool_calls": [{"index": 0, "id": f"tool-{number}", "type": "function",
                                                   "function": {"name": sv.tool, "arguments": ""}}]},
                          "args": {"tool_calls": [{"index": 0, "function": {"arguments": text}}]},
@@ -347,7 +354,8 @@ def start_fake(**kw):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeVllm)
     server.daemon_threads = True
     defaults = dict(max_len=131072, reasoning=6, content=5, tool="Read", tool_args='{"file_path": "/workspace/a.py"}',
-                    delay=0.0, itl=0.0, status=200, fail=set(), stall=set(), metrics=None, preemptions=0, evict=False)
+                    delay=0.0, itl=0.0, status=200, fail=set(), stall=set(), metrics=None, preemptions=0, evict=False,
+                    whole_args=False)
     for k, v in {**defaults, **kw}.items():
         setattr(server, k, v)
     server.lock, server.requests, server.cache, server.chats = threading.Lock(), [], {}, 0
@@ -551,6 +559,18 @@ def test_turns_cut_before_their_first_token_bound_the_ttft_from_below(fake, tmp_
     lines = r.stdout.splitlines()
     p50, p90, p99 = lines[lines.index(ab.HEADER) + 1].split()[6:9]
     assert not p50.startswith("≥") and p90.startswith("≥") and p99.startswith("≥")
+
+
+def test_a_tool_call_cut_while_its_arguments_are_held_back_censors_its_decode_speed(fake, tmp_path):
+    """Ergo's parser sends a call's arguments whole, once complete: while they are generated nothing streams, so a turn
+    cut then generated tokens its last chunk did not count. Its decode speed so far is unknown, and left out."""
+    srv = fake(reasoning=2, tool_args=json.dumps({"command": "x" * 300}), whole_args=True, itl=0.1)
+    r, rows = bench(tmp_path, [srv], "--levels", "1", "--turns", "1", "--once", "--budget", "2.5")
+    (t,) = rows["turn"]
+    assert t["status"] == "cut" and t["completion_tokens"] == 3 and "ttft_s" in t   # 2 of reasoning, the call's name
+    assert t["decode_censored"] and t["decode_tok_s"] is None
+    decode = rows["level"][0]["decode"]
+    assert decode["n"] == 0 and decode["censored"] == 1
 
 
 def test_turns_of_the_warmup_and_the_grace_keep_the_load_but_are_not_measured(fake, tmp_path):
