@@ -9,6 +9,9 @@ _SCOPES = os.environ.get("ERGO_PROFILE_SCOPES", "0") == "1"
 # Fused Triton kernels (triton_ops.py) instead of the eager torch ops below.
 # On by default; ERGO_TRITON=0 selects the torch reference path.
 USE_TRITON = os.environ.get("ERGO_TRITON", "1") == "1"
+# ERGO_ZERO_MOE_BUFFERS=1: the MoE grouped GEMMs write into torch.zeros buffers (moe.py), so a row a kernel leaves
+# unwritten reads as 0, not stale memory. An A/B switch for the NaN hunt (job 9159870); off by default.
+ZERO_MOE_BUFFERS = os.environ.get("ERGO_ZERO_MOE_BUFFERS", "0") == "1"
 
 
 def scope(name: str):
