@@ -628,6 +628,17 @@ def test_a_repeated_level_gets_sessions_and_salts_of_its_own(fake, tmp_path):
     assert {t["session"] for t in rows["turn"]} == {"1.0.0", "1#2.0.0"}
 
 
+def test_a_level_that_starts_before_the_server_went_idle_is_marked_unsettled(fake, tmp_path):
+    """A cut request can go on in the server (here: it waits 6 s for its first token). Still running when --settle
+    runs out, it loads the next level, which is marked so."""
+    srv = fake(delay=6)
+    r, rows = bench(tmp_path, [srv], "--levels", "1,1", "--turns", "1", "--once", "--budget", "1.5", "--settle", "1")
+    assert [x["settled"] for x in rows["level"]] == [True, False]
+    lines = r.stdout.splitlines()
+    head = lines.index(ab.HEADER)
+    assert not lines[head + 1].endswith("UNSETTLED") and lines[head + 2].endswith("UNSETTLED")
+
+
 def test_levels_and_the_jit_warmup_are_on_the_run_clock(fake, tmp_path):
     srv = fake()
     r, rows = bench(tmp_path, [srv], "--levels", "1,2", "--turns", "1", "--once", "--budget", "30", jit=True)
@@ -713,7 +724,7 @@ def test_bad_arguments_are_usage_errors(bad, message):
 def test_a_level_line_keeps_its_columns_without_metrics():
     """A server without /metrics (or a level with no turn) prints dashes as wide as the numbers they stand for."""
     full = {"level": 64, "turns_ok": 250, "errors": 0, "cut": 3, "agg_tok_s": 301.5, "agg_tok_s_server": 300.2,
-            "aborted": False,
+            "aborted": False, "settled": True,
             "ttft": {"p50": 1.2, "p90": 3.4, "p99": 9.9, "lower_bound": ["p99"]}, "decode": {"p50": 4.8, "p10": 3.9},
             "prompt": {"mean": 21000, "p100": 41000}, "reasoning_mean": 310, "reply_mean": 80,
             "tool_call_share": 0.9, "starved": 2, "preemptions_level": 0, "prefix_lost": 1, "prefix_lost_censored": 2,

@@ -36,8 +36,9 @@ way is censored: its TTFT and its decode speed so far still count, its length do
 token, its TTFT counts as its wait so far (ttft_censored_s), a lower bound, and so are the TTFT statistics that it
 could raise (lower_bound in the level row, a "≥" in the table). Cut inside a tool call, whose arguments Ergo's
 parser sends whole, it generated tokens that no chunk counted: its decode speed is unknown (decode_censored). Before
-each level the server must go idle (running + waiting = 0, for at most --settle s). A first request to each endpoint
-absorbs the Triton JIT compiles (--no-jit-warmup skips it).
+each level the server must go idle (running + waiting = 0, for at most --settle s); a level that starts before it
+was seen idle, as earlier requests may still load it, is marked so (settled: false, UNSETTLED in the table). A first
+request to each endpoint absorbs the Triton JIT compiles (--no-jit-warmup skips it).
 
 Per turn (JSONL rows of kind "turn"): TTFT (the first streamed chunk that carries generated text), decode tok/s
 ((completion_tokens - k) / (last chunk - TTFT), where k is the tokens in that first chunk by the continuous usage
@@ -945,16 +946,18 @@ class Level:
 
 
 def settle(eps, limit):
-    """Wait, at most `limit` s, until no endpoint runs or queues a request; return the seconds waited."""
+    """Wait, at most `limit` s, until no endpoint runs or queues a request: (the seconds waited, whether they were seen
+    idle). A failed /metrics read does not show it."""
     t0 = now()
-    while now() - t0 < limit:
+    while True:
         try:
             if not sum((m["running"] or 0) + (m["waiting"] or 0) for m in (ep.metrics() for ep in eps)):
-                break
-        except Exception:   # no /metrics: nothing to wait for
-            break
+                return now() - t0, True
+        except Exception:   # not known to be idle: try again
+            pass
+        if now() - t0 >= limit:
+            return now() - t0, False
         time.sleep(1)
-    return now() - t0
 
 
 # ------------------------------------------------------------------------------------------------------ statistics
@@ -1046,7 +1049,8 @@ def summarize(lv, pollers, t_run):
     censored = [r for r in measured if r["status"] == "cut"]
     return {"kind": "level", "level": lv.n, "level_index": lv.index, "key": lv.key, "endpoints": len(lv.eps),
             "t0": round(lv.t0 - t_run, 3), "wall_s": round(lv.wall, 1), "settle_s": round(lv.settle, 1),
-            "window_s": [w0, round(w1, 1)], "measured_starts_s": [w0, a.budget - a.grace], "aborted": lv.aborted,
+            "settled": lv.settled, "window_s": [w0, round(w1, 1)], "measured_starts_s": [w0, a.budget - a.grace],
+            "aborted": lv.aborted,
             "turns_ok": len(done), "cut": len(censored),
             "cut_before_first_token": len(waiting),
             "errors": sum(r["status"] == "error" for r in recs),
@@ -1110,7 +1114,8 @@ def level_line(s):
             f"{fmt(d['p10'], '5.2f')} {kilo(s['prompt']['mean']):>9} {kilo(s['prompt']['p100']):>6} "
             f"{fmt(m['hit_rate'], '6.1f', 100)} {lost} {fmt(m['kv_peak'], '7.1f', 100)} "
             f"{run:>12} {fmt(m['waiting_peak'], '9.0f')} {fmt(s['preemptions_level'], '8.0f')} {think:>12} "
-            f"{fmt(s['tool_call_share'], '6.0f', 100)} {s['starved']:>8}" + ("  ABORTED" if s["aborted"] else ""))
+            f"{fmt(s['tool_call_share'], '6.0f', 100)} {s['starved']:>8}" + ("  ABORTED" if s["aborted"] else "")
+            + ("" if s["settled"] else "  UNSETTLED"))
 
 
 def breakdown(summaries, key, buckets, title):
@@ -1252,10 +1257,10 @@ def main(argv=None):
     print(HEADER, flush=True)
     summaries = []
     for i, n in enumerate(levels):
-        waited = settle(eps, a.settle)
+        waited, settled = settle(eps, a.settle)
         repeat = levels[:i].count(n)   # a repeated S gets its own sessions and salts: "16#2" for the second 16
         lv = Level(n, i, f"{n}#{repeat + 1}" if repeat else str(n), a, eps, max_context, run_id, sink)
-        lv.settle = waited
+        lv.settle, lv.settled = waited, settled
         lv.run()
         s = summarize(lv, pollers, t_run)
         sink(s)
