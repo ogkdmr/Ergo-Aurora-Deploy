@@ -1,7 +1,7 @@
-"""The nan_check call sites in moe.py, run on CPU: the XPU kernels (remap, grouped GEMM, moe_gather) are replaced by
-plain-torch versions of their contracts and the layers are built without vLLM's parallel state. Off, the instrumented
-code runs the same kernel calls and checks nothing; on, an injected NaN is reported at the right layer and site.
-Needs vLLM importable (Aurora frameworks module); skipped elsewhere."""
+"""The nan_check call sites in moe.py and model.py, run on CPU: the XPU kernels (remap, grouped GEMM, moe_gather) are
+replaced by plain-torch versions of their contracts and the layers are built without vLLM's parallel state. Off, the
+instrumented code runs the same kernel calls and checks nothing; on, an injected NaN is reported at the right layer
+and site. Needs vLLM importable (Aurora frameworks module); skipped elsewhere."""
 import logging
 from types import SimpleNamespace
 
@@ -11,7 +11,7 @@ pytest.importorskip("vllm", reason="needs vLLM (Aurora frameworks module)")
 import torch  # noqa: E402
 from torch import nn  # noqa: E402
 
-from vllm_ergo_xpu import moe, nan_check, ops  # noqa: E402
+from vllm_ergo_xpu import model, moe, nan_check, ops  # noqa: E402
 from vllm_ergo_xpu.nan_check import Checker  # noqa: E402
 
 NAN = float("nan")
@@ -99,6 +99,7 @@ def moe_inputs():
 @pytest.fixture
 def kernels(monkeypatch):
     monkeypatch.setattr(ops, "USE_TRITON", False)          # the torch path: no triton on CPU
+    monkeypatch.setattr(model, "residual_norm", ops.residual_norm_torch)
     return Kernels(monkeypatch)
 
 
@@ -137,6 +138,19 @@ def test_off_the_moe_runs_the_same_kernel_calls_and_checks_nothing(kernels, monk
     assert torch.equal(out_on, out_off) and not caplog.records
     # on, with replays: each GEMM and the gather run twice; the forward pass keeps the first run's results
     assert [name for name, _ in kernels.calls] == ["remap", "gemm", "gemm", "gemm", "gemm", "gather", "gather"]
+
+
+def test_off_attention_and_the_decoder_layer_check_nothing(kernels, monkeypatch):
+    layer = decoder_layer(attention())
+    args = (torch.arange(T), torch.randn(T, H), torch.randn(T, H).bfloat16(), torch.ones(H))
+    with monkeypatch.context() as off:
+        off.setattr(nan_check, "ENABLED", False)
+        no_isfinite(off)
+        out_off = layer(*args)
+    monkeypatch.setattr(nan_check, "ENABLED", True)
+    monkeypatch.setattr(nan_check, "_checker", Checker(replay=True, log=LOG))
+    out_on = layer(*args)
+    assert all(torch.equal(a, b) for a, b in zip(out_on, out_off))
 
 
 # ---- on: MoE sites ---------------------------------------------------------------------------------------------
@@ -213,3 +227,69 @@ def test_nan_router_logits_are_reported_at_the_router(kernels, on, caplog):
     assert f"layer={LAYER} site=moe.router_logits pp=0 tp=3" in text
     assert f"logits ({T}, {E}) float32: {T} non-finite ({T} nan, 0 inf) in {T} of {T} rows" in text
     assert "row 0 has 1 in cols 9..9" in text and "NaN first appears at moe.router_logits: its inputs are finite" in text
+
+
+# ---- on: attention and the residual stream ---------------------------------------------------------------------
+D, NH, NKV = 4, 2, 1
+
+
+def attention(attn=None):
+    a = object.__new__(model.ErgoAttention)
+    nn.Module.__init__(a)
+    a.layer_id, a.head_dim, a.eps, a.nh, a.nkv = LAYER, D, 1e-6, NH, NKV
+    a.q_size, a.kv_size = NH * D, NKV * D
+    a.q_norm_weight, a.k_norm_weight = torch.ones(D), torch.ones(D)
+    a.rope = ops.InterleavedRope(D, 1e4, 256)
+    w = torch.randn((NH + 2 * NKV) * D, H) / 3
+    a.wqkv = lambda x: ((x.float() @ w.t()).bfloat16(), None)
+    a.attn = attn or (lambda q, k, v: q.clone())
+    wo = torch.randn(H, NH * D) / 3
+    a.wo = lambda o: ((o.float() @ wo.t()).bfloat16(), None)
+    return a
+
+
+def decoder_layer(attn, ffn=None):
+    layer = object.__new__(model.ErgoDecoderLayer)
+    nn.Module.__init__(layer)
+    layer.layer_id, layer.eps, layer.dtype, layer.is_moe = LAYER, 1e-6, torch.bfloat16, False
+    layer.attention = attn
+    layer.feed_forward = ffn or (lambda x: x.clone())
+    layer.post_attention_norm_weight = layer.ffn_norm_weight = layer.post_ffn_norm_weight = torch.ones(H)
+    coef = ops.residual_coefficients(torch.zeros(H))
+    layer._coefs = (coef, coef)
+    return layer
+
+
+def test_a_nan_q_norm_weight_is_reported_at_qk_norm_rope(kernels, on, caplog):
+    a = attention()
+    a.q_norm_weight[1] = NAN
+    a(torch.arange(T), torch.randn(T, H).bfloat16())
+    text = errors(caplog)
+    assert f"first non-finite value of forward pass 1 (5 tokens, positions 100..104): layer={LAYER} " \
+           "site=attn.qk_norm_rope pp=0 tp=3" in text
+    # element 1 of each head, and element 0 that RoPE rotates with it
+    assert f"q ({T}, {NH * D}) bfloat16: {T * NH * 2} non-finite" in text and f"k ({T}, {D}) bfloat16: finite" in text
+    assert "NaN first appears at attn.qk_norm_rope: its inputs are finite" in text
+
+
+def test_a_nan_from_the_attention_kernel_is_reported_with_the_kv_cache_scan(kernels, on, caplog):
+    def kernel(q, k, v):
+        o = q.clone()
+        o[3, 2] = NAN
+        return o
+
+    a = attention(kernel)
+    a(torch.arange(T), torch.randn(T, H).bfloat16())
+    text = errors(caplog)
+    assert f"layer={LAYER} site=attn.core pp=0 tp=3" in text and "first rows [3]" in text
+    assert "tokens [3] at positions [103]" in text and "KV cache: not bound to this layer" in text
+    assert "NaN first appears at attn.core: its inputs are finite (attention also reads the KV cache" in text
+
+
+def test_a_nan_entering_the_residual_stream_points_upstream(kernels, on, caplog):
+    residual = torch.randn(T, H)
+    residual[4, 0] = NAN   # arrives from the previous layer (or pipeline stage)
+    decoder_layer(attention())(torch.arange(T), residual, torch.randn(T, H).bfloat16(), torch.ones(H))
+    text = errors(caplog)
+    assert f"layer={LAYER} site=residual_norm.attn pp=0 tp=3" in text
+    assert "came from upstream of residual_norm.attn: input residual_in is already non-finite" in text
