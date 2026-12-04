@@ -50,10 +50,10 @@ fi
 
 has_step() { [[ " ${STEPS} " == *" $1 "* ]]; }
 
-run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, EXTRA and STEPS
-  local v=$1 V=$OUT/$1; mkdir -p $V
-  step "[$v] vllm serve (ERGO_GRAPHS=$ERGO_GRAPHS ${EXTRA[*]})"
-  PORT=$PORT setsid scripts/serve_ergo.sh $EXTRA > $V/serve.log 2>&1 &
+run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, VENV (the server's own env settings), EXTRA and STEPS
+  local v=$1 V=$OUT/$1 desc=(ERGO_GRAPHS=$ERGO_GRAPHS $VENV $EXTRA); mkdir -p $V
+  step "[$v] vllm serve (${desc[*]})"
+  PORT=$PORT setsid env $VENV scripts/serve_ergo.sh $EXTRA > $V/serve.log 2>&1 &
   SPID=$!   # session and process-group leader: stop_server kills the whole group
   local t0=$SECONDS
   until curl -sf localhost:$PORT/health >/dev/null 2>&1; do
@@ -188,6 +188,7 @@ run_agents() {  # $1 = variant dir
 VARIANTS=(${=VARIANTS:-eager})
 for v in $VARIANTS; do
   unset ERGO_PYTHON   # only the `installed` variant sets it
+  VENV=()             # env settings for this variant's server only (env(1) assignments)
   case $v in
     eager)        ERGO_GRAPHS=0; EXTRA=(); STEPS="probe kv";;
     fp8kv)        ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;
