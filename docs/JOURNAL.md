@@ -248,6 +248,33 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
   - The 16 × (60K prefill + 2048 decode) work took 956 s, about the same as 1 node (911 s).
 - **Conclusion for long-horizon agents:** 2-node endpoints are far better per node than 1-node ones, beyond the ≈3× estimate in #16. Decode speed per sequence at 2 nodes still needs a measurement, the agent benchmark (#15).
 
+## 2026-12-04: 16 Ergo endpoints via Aegis, with a five-harness swarm over them (job 9159761)
+- **Setup:**
+  - `scripts/pbs_aegis_validate.sh` (branch `aegis-scale`, PR #19) on 16 `debug-scaling` nodes.
+  - ExaForge's `configs/aegis_configs/ergo_16.yaml` (ExaForge PR #30, which adds `stage_dirs`), Aegis e8704d5, and this repo's plugin from main.
+  - Then the probes on every endpoint at once, then ExaForge's toy swarm (`SWARM=1`): 64 tasks per harness, 32 agents at a time, all 16 endpoints as `BASE_URL`s.
+- **Staging:**
+  - 626.1 GB went to 16 nodes in 883.9 s; on 1 node it takes 832 s (job 9159562), so 16× the nodes cost 6% more.
+  - Per target: `/tmp` 442.8 s and `/dev/shm` 439.9 s, one broadcast after the other at 0.66 GiB/s.
+  - 575 GB of RAM was left per node.
+- **Serving:**
+  - All 16 instances were healthy about 150 s after staging.
+  - `probe_api.py` (chat, `/v1/responses` and `/v1/messages`, 12 checks) and ExaForge's `smoke --expect-reasoning`: 0 failures on 16 endpoints.
+  - The vLLM logs show no errors, and every request returned 200.
+- **Swarm:** Pi and Hermes 64/64, OpenClaude 63/64, Claude Code 60/64, Codex 57/64. Median task time was 18–34 s. Every quarantined task traces to the model or the harness:
+  - **Tool skipped:** 5 one-turn answers (Claude Code and OpenClaude) never ran the Bash tool; four reversed the word wrongly, and the fifth is the leaked call below.
+  - **Leaked tool call (OpenClaude):** one call's arguments came back as text.
+  - **Missing answers (Codex):** two tasks ran the tool, then ended without a final message. That and the leaked call are #20, which looks into the `ergo` parser or the model's control tokens.
+  - **Codex start-up (ExaForge#29):** Codex's first wave of 32 simultaneous starts all failed, 17 by a Rust panic within 2 s and 15 by hanging with no output for 300 s. Most retries passed.
+- **The script's verdict** now counts wrong answers apart from failed tasks; `SWARM_STRICT=1` keeps the strict rule.
+- **What it settles:**
+  - ExaForge #18 (staging at 1 and 16 nodes) and #19 (16 endpoints via Aegis, probes on all, OpenClaude end to end) meet their acceptance.
+  - #8's "N independent replicas" is covered by Aegis, now at 16 nodes. The router is ExaForge's sticky, KV-aware scheduler.
+- **Next:**
+  - Concurrent staging (Aegis branch `concurrent-staging`, `stage_streams`) for #9;
+  - #20;
+  - the quality and long-context probes (#7, #17).
+
 ## 2026-12-04: needle and numerical-agreement probes (#7, #17, #6; branch `quality-probes`)
 - **Why:** FP8 KV doubles capacity (job 9159060), but nothing has checked that it keeps long-context retrieval or the model's numbers. #7 also still wants needles at 32K/128K and the 16K prefill row.
 - **`scripts/needle_probe.py`** (stdlib): a grid of prompt lengths × needle depths, one streamed chat request at a time, thinking off.
