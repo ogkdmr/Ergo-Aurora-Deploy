@@ -2,6 +2,7 @@
 the checks passed (Copilot on PR #18). Needs the Aurora module environment (the job sources
 scripts/env.sh); skipped elsewhere. `sleep` is stubbed for speed. `pkill` is the real one: the job may
 only sweep the session of the server it started, which the foreign-server test checks."""
+import json
 import os
 import shutil
 import socket
@@ -38,6 +39,57 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 HTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+"""
+# Enough of a vLLM for the real needle and quality probes, on the port in argv[1]: /v1/models (max_model_len from
+# ERGO_MAX_MODEL_LEN, as serve_ergo.sh would pass it), /tokenize (a token per word), streamed chat that answers
+# the needle, and greedy chat with logprobs. Given `fp8` among its args (the variant's --kv-cache-dtype fp8),
+# its logprobs are 0.01 lower and it takes the runner-up from token 5 on: a near-tie flip, as FP8 KV might.
+FAKE_ERGO = """\
+import json, os, re, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+FP8 = "fp8" in sys.argv[2:]
+class Handler(BaseHTTPRequestHandler):
+    def send(self, obj, ctype="application/json"):
+        body = (obj if isinstance(obj, str) else json.dumps(obj)).encode()
+        self.send_response(200)
+        self.send_header("content-type", ctype)
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path == "/v1/models":
+            return self.send({"data": [{"id": "ergo", "max_model_len": int(os.environ["ERGO_MAX_MODEL_LEN"])}]})
+        self.send("vllm:num_preemptions_total 0\\n", "text/plain")
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        text = " ".join(m.get("content") or "" for m in body["messages"])
+        n = 10 + len(text.split())
+        if self.path == "/tokenize":
+            return self.send({"count": n, "tokens": [], "max_model_len": 0})
+        if body.get("stream"):
+            code = (re.findall(r"is (\\d{6})\\.", text) or ["000000"])[0]
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+            for ev in ({"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]},
+                       {"choices": [{"index": 0, "delta": {"content": code}, "finish_reason": "stop"}]},
+                       {"choices": [], "usage": {"prompt_tokens": n, "completion_tokens": 1}}):
+                self.wfile.write(f"data: {json.dumps(ev)}\\n\\n".encode())
+            return self.wfile.write(b"data: [DONE]\\n\\n")
+        seed, content, ids = len(text) % 97, [], []
+        for i in range(body["max_tokens"]):
+            t = (seed + 7 * i) % 900 + 10
+            chosen, other = (t + 1, t) if FP8 and i >= 5 else (t, t + 1)
+            lp = -0.11 if FP8 else -0.1
+            content.append({"token": f"token_id:{chosen}", "logprob": lp, "top_logprobs": [
+                {"token": f"token_id:{chosen}", "logprob": lp}, {"token": f"token_id:{other}", "logprob": lp - 0.2}]})
+            ids.append(chosen)
+        self.send({"prompt_token_ids": [seed], "usage": {"prompt_tokens": n}, "choices": [{"index": 0,
+                   "message": {"content": "x"}, "logprobs": {"content": content}, "token_ids": ids,
+                   "finish_reason": "length"}]})
+    def log_message(self, *args):
+        pass
+ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
 """
 # A server's worker that left its process group but not its session (argv[1]: where to write its pid).
 STRAGGLER = """\
@@ -88,7 +140,8 @@ class Job:
         self.bin.mkdir()
         self.script(self.bin / "sleep", "#!/bin/sh\n")
         self.script(tmp / "exaforge" / "scripts" / "vllm_probe.py", "import sys\nsys.exit(0)\n")
-        self.env = {k: v for k, v in os.environ.items() if k not in ("ERGO_PYTHON", "PYTHONPATH", "VLLM_PLUGINS")}
+        self.env = {k: v for k, v in os.environ.items()
+                    if k not in ("ERGO_PYTHON", "PYTHONPATH", "VLLM_PLUGINS", "ERGO_MAX_MODEL_LEN", "ERGO_TRITON")}
         self.env.update(PATH=f"{self.bin}:{os.environ['PATH']}", PBS_O_WORKDIR=str(self.repo), PBS_JOBID="1.test",
                         VARIANTS="installed", TESTS="0", AGENTS="0", EXAFORGE=str(tmp / "exaforge"))
 
@@ -103,6 +156,14 @@ class Job:
 
     def healthy_server(self, mode=""):
         self.serve(f"exec python3 {self.tmp}/stub_server.py $PORT {mode}")
+
+    def fake_ergo(self):
+        """Serve FAKE_ERGO, and log each start's arguments and server-side env to `self.starts`."""
+        self.starts = self.tmp / "starts.txt"
+        (self.tmp / "fake_ergo.py").write_text(FAKE_ERGO)
+        self.serve(f'echo "args=[$*] len=${{ERGO_MAX_MODEL_LEN-unset}} triton=${{ERGO_TRITON-unset}}" >> {self.starts}\n'
+                   f'export ERGO_MAX_MODEL_LEN=${{ERGO_MAX_MODEL_LEN:-65536}}\n'
+                   f'exec python3 {self.tmp}/fake_ergo.py $PORT "$@"')
 
     def run(self, port=None, **env):
         r = subprocess.run(["zsh", str(self.repo / "scripts" / "pbs_serve_probe.sh")], capture_output=True,
@@ -235,3 +296,66 @@ def test_job_passes_when_every_check_passes(job):
     r = job.run()
     assert r.returncode == 0, r.summary
     assert "JOB DONE" in r.summary and "FAIL" not in r.summary
+
+
+QUICK = {"NEEDLE_LENGTHS": "1k,2k", "NEEDLE_DEPTHS": "0.5", "PREFILL_LENS": "500", "QUALITY_MAX_TOKENS": "8"}
+
+
+def test_quality_serves_bf16_then_fp8_kv_and_compares_them(job):
+    """VARIANTS=quality, with the real probes: a BF16-KV server, then an FP8-KV one, both at 131072 tokens. Each
+    runs the prefill rows, the quality run (BF16 twice: the noise floor) and the needle grid; FP8 is compared
+    with BF16, against that floor."""
+    job.fake_ergo()
+    r = job.run(VARIANTS="quality", **QUICK)
+    assert r.returncode == 0, r.summary
+    assert job.starts.read_text().splitlines() == ["args=[] len=131072 triton=unset",
+                                                   "args=[--kv-cache-dtype fp8] len=131072 triton=unset"]
+    out = job.repo / "logs" / "serve" / "1"
+    for v in ("quality_bf16", "quality_fp8"):
+        assert all((out / v / f).stat().st_size for f in ("prefill.jsonl", "needle.jsonl", "quality.jsonl"))
+    noise = (out / "quality_bf16" / "quality_noise.txt").read_text()
+    assert "exact match 24/24" in noise and "verdict: CONSISTENT" in noise   # the fake is deterministic
+    compare = (out / "quality_fp8" / "quality_compare.txt").read_text()
+    assert "noise floor (A vs" in compare and "24 near-tie flips" in compare and "verdict: CONSISTENT" in compare
+    assert json.loads((out / "quality_fp8" / "quality_compare.json").read_text())["summary"]["prompts"] == 24
+    s = r.summary
+    assert s.count("needle: 1/1 pass") == 2 and s.count("needle: 2/2 pass") == 2   # prefill row; the grid
+    assert "quality run quality_bf16: 24/24 prompts ok" in s and "quality run quality_bf16_rerun: 24/24" in s
+    assert "quality run quality_fp8: 24/24 prompts ok" in s and s.count("verdict: CONSISTENT") == 2
+    assert s.index("[quality_bf16] quality run quality ") < s.index("[quality_bf16] needle grid")
+    assert "JOB DONE" in s and "FAIL" not in s
+
+
+def test_quality_server_settings_stay_with_their_variant(job):
+    """The torch path and the 131072-token default go to the quality variant's server only; a length the
+    job sets wins. With no baseline in the job or QUALITY_BASE, the comparison is skipped with a note."""
+    job.fake_ergo()
+    job.script(job.repo / "scripts" / "probe_api.py", "print('PASS stub')\n")
+    job.script(job.repo / "scripts" / "kv_probe.py", "import sys\nsys.exit(0)\n")
+    r = job.run(VARIANTS="quality_torch eager", **QUICK)
+    assert r.returncode == 0, r.summary
+    assert "[quality_torch] no quality baseline to compare with" in r.summary
+    assert job.starts.read_text().splitlines() == ["args=[] len=131072 triton=0", "args=[] len=unset triton=unset"]
+    job.starts.unlink()
+    r = job.run(VARIANTS="quality_torch eager", ERGO_MAX_MODEL_LEN="65536", **QUICK)
+    assert r.returncode == 0, r.summary
+    assert job.starts.read_text().splitlines() == ["args=[] len=65536 triton=0", "args=[] len=65536 triton=unset"]
+
+
+def test_job_fails_when_a_quality_run_fails(job):
+    job.fake_ergo()
+    job.script(job.repo / "scripts" / "quality_probe.py", "import sys\nsys.exit(1 if sys.argv[1] == 'run' else 0)\n")
+    r = job.run(VARIANTS="quality_bf16", **QUICK)
+    assert r.returncode == 1, r.summary
+    assert "FAIL [quality_bf16] quality run quality (exit 1)" in r.summary
+    assert "needle: 2/2 pass" in r.summary   # the server is fine: the variant goes on
+
+
+def test_job_fails_when_a_quality_comparison_has_nothing_to_compare(job, tmp_path):
+    """QUALITY_BASE names a run whose every request failed: compare finds no prompt to compare and exits 1."""
+    base = tmp_path / "base.jsonl"
+    base.write_text(json.dumps({"meta": {"label": "broken"}}) + "\n" + json.dumps({"id": "code_sql", "error": "x"}))
+    job.fake_ergo()
+    r = job.run(VARIANTS="quality_fp8", QUALITY_BASE=str(base), **QUICK)
+    assert r.returncode == 1, r.summary
+    assert "verdict: NO DATA" in r.summary and "FAIL [quality_fp8] quality compare quality_compare.txt (exit 1)" in r.summary
