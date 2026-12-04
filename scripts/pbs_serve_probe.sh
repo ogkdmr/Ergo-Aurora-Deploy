@@ -111,7 +111,7 @@ run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, EXTRA and STEPS
   if has_step kvcap; then   # capacity: all KV_LEVELS contexts resident at once
     step "[$v] kv_probe capacity (${KV_LEN:-60000} tokens x ${KV_CAP_LEVELS:-16}, ${KV_MAX_TOKENS:-2048} new tokens)"
     timeout 1500 python3 scripts/kv_probe.py http://localhost:$PORT --len ${KV_LEN:-60000} \
-        --levels ${KV_CAP_LEVELS:-16} --max-tokens ${KV_MAX_TOKENS:-2048} \
+        --levels ${KV_CAP_LEVELS:-16} --max-tokens ${KV_MAX_TOKENS:-2048} --require-resident \
         --out $V/kv_cap.jsonl > $V/kv_cap.log 2>&1
     rc=$?
     echo "exit $rc $(cat $V/kv_cap.jsonl 2>/dev/null | cut -c1-260)" >> $S
