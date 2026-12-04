@@ -307,3 +307,25 @@ def test_reports_list_a_failed_report_and_a_response_during_it_is_inconclusive(t
     assert out[-1] == ("NaN responses with an ERGO_NAN non-finite report while they ran: 0 of 2; inconclusive (a "
                        "report failed while they ran, so its failure is unlogged): during (c1x1 rep 1); without one: "
                        "later (c1x1 rep 1) -> not seen by the checks: after the logits (sampler, logprobs) or unchecked")
+
+
+def test_reports_count_a_failed_remap_validation_and_a_response_during_it_is_inconclusive(tmp_path):
+    """Copilot (PR #25): 'remap validation failed' was no known kind, so the log summarized as 0 remap faults although
+    that layer's permuted rows went unchecked, and a NaN response meanwhile was 'not seen by the checks'."""
+    log = ("(Worker_PP0_TP1 pid=20) WARNING 12-04 10:07:01 [nan_check.py:400] ERGO_NAN checks on (pp=0 tp=1): x\n"
+           "(Worker_PP0_TP1 pid=20) ERROR 12-04 10:20:00 [nan_check.py:300] ERGO_NAN #1 remap validation failed in "
+           "forward pass 3: layer=5 site=moe.remap pp=0 tp=1: RuntimeError: device-side assert; this layer's permuted "
+           "rows are not checked\n")
+    requests = [{"meta": {"started": "2026-12-04T10:00:00"}},
+                {"pass": "c1x1", "rep": 1, "id": "during", "outcome": "nan", "start": at("10:19:50"),
+                 "end": at("10:20:10")}]
+    r = reports(tmp_path, log, requests)
+    assert r.returncode == 0, r.stdout + r.stderr
+    out = r.stdout.splitlines()
+    assert out[0].endswith(", 1 remap faults, 0 invalid routes")
+    assert out[1] == ("  remap #1 Worker_PP0_TP1 pp=0 tp=1 at 10:20:00: remap validation failed in forward pass 3: "
+                      "layer=5 site=moe.remap pp=0 tp=1: RuntimeError: device-side assert; this layer's permuted rows "
+                      "are not checked")
+    assert out[-1] == ("NaN responses with an ERGO_NAN non-finite report while they ran: 0 of 1; inconclusive (remap "
+                       "validation failed while they ran, so a layer's permuted rows went unchecked): during (c1x1 "
+                       "rep 1)")
