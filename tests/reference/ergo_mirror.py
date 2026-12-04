@@ -59,15 +59,17 @@ def load_config(model_dir: str) -> ErgoConfig:
         return ErgoConfig(**json.load(f))
 
 
-def iter_checkpoint(model_dir: str):
-    """model.py ErgoForCausalLM._iter_local_weights at TP=1, PP=1: every tensor, the experts via get_slice."""
+def iter_checkpoint(model_dir: str, names=None):
+    """model.py ErgoForCausalLM._iter_local_weights at TP=1, PP=1: every tensor (or those in `names`), the experts via
+    get_slice."""
     from safetensors import safe_open
 
     with open(os.path.join(model_dir, "model.safetensors.index.json")) as f:
         wmap = json.load(f)["weight_map"]
     by_file: dict[str, list[str]] = {}
     for name, fname in wmap.items():
-        by_file.setdefault(fname, []).append(name)
+        if names is None or name in names:
+            by_file.setdefault(fname, []).append(name)
     for fname in sorted(by_file):
         with safe_open(os.path.join(model_dir, fname), framework="pt") as fh:
             for name in by_file[fname]:
@@ -79,11 +81,11 @@ def iter_checkpoint(model_dir: str):
                     yield name, fh.get_tensor(name), False
 
 
-def load_params(model_dir: str, config: ErgoConfig, dtype: torch.dtype) -> dict[str, torch.Tensor]:
+def load_params(model_dir: str, config: ErgoConfig, dtype: torch.dtype, names=None) -> dict[str, torch.Tensor]:
     """The plugin's parameters after load_weights, by their names in ErgoForCausalLM.named_parameters(), in the dtypes
     the plugin allocates (model.py `_p` is FP32; linear layers take the model dtype; moe.py fixes the rest)."""
     params: dict[str, torch.Tensor] = {}
-    for name, w, _pre_sliced in iter_checkpoint(model_dir):  # model.py: load_weights
+    for name, w, _pre_sliced in iter_checkpoint(model_dir, names):  # model.py: load_weights
         if name == "tok_embeddings.weight":
             params["model.embed_tokens.weight"] = w.float()  # VocabParallelEmbedding(params_dtype=float32)
             continue
@@ -166,12 +168,20 @@ def shared_add_rounding(dtype: torch.dtype):
 
 
 class ErgoMirror:
-    """ErgoForCausalLM (model.py) at TP=1, PP=1 on one sequence."""
+    """ErgoForCausalLM (model.py) at TP=1, PP=1 on one sequence. With `layers`, only those layers' weights (and the
+    norm that follows each) are loaded, for `layer_from` on a real checkpoint."""
 
-    def __init__(self, model_dir: str, dtype: torch.dtype = torch.float32, max_pos: int = 4096):
+    def __init__(self, model_dir: str, dtype: torch.dtype = torch.float32, max_pos: int = 4096, layers=None):
         self.config = c = load_config(model_dir)
         self.dtype = dtype
-        self.p = load_params(model_dir, c, dtype)
+        names = None
+        if layers is not None:
+            with open(os.path.join(model_dir, "model.safetensors.index.json")) as f:
+                wmap = json.load(f)["weight_map"]
+            names = {k for k in wmap if k.split(".")[:2] in [["layers", str(i)] for i in layers]}
+            names |= {f"layers.{i + 1}.attention_norm.weight" if i + 1 < c.num_hidden_layers else "norm.weight"
+                      for i in layers}
+        self.p = load_params(model_dir, c, dtype, names)
         self.eps = c.rms_norm_eps
         self.L = c.num_hidden_layers
         self.nh, self.nkv, self.D = c.num_attention_heads, c.num_key_value_heads, c.head_dim
