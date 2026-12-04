@@ -182,3 +182,46 @@ def test_a_call_body_that_is_json_but_not_an_object_is_no_crash(ergo, streaming,
         reasoning, content, calls = _parse(parser, ergo, ids, request)
     assert (reasoning, content) == ("r", "ok")
     assert all(not call["arguments"] or not call["arguments"].startswith("{") for call in calls)
+
+
+def test_parser_engines_share_the_tokenizer_tables_and_nothing_else(ergo):
+    """ErgoParser builds the tables vLLM derives from the tokenizer (token-id terminals, the drop table of its
+    special tokens) once per tokenizer and config, and gives each parser a copy with its own scanner and lexer (#20).
+    Its engine has the attributes of one vLLM builds itself, so vLLM state the copy would share can't slip in."""
+    from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
+
+    from vllm_ergo_xpu.parser import ErgoParser, ergo_config
+
+    a, b = ErgoParser(ergo, None)._engine, ErgoParser(ergo, None)._engine
+    assert a._resolved_token_ids is b._resolved_token_ids and a._lexer._shape is b._lexer._shape
+    assert a._scanner is not b._scanner and a._lexer is not b._lexer
+    vllm_engine = StreamingParserEngine(ergo_config(), ergo)
+    assert set(vars(a)) == set(vars(vllm_engine)) | {"hand_off"}
+    assert a._resolved_token_ids == vllm_engine._resolved_token_ids and a._has_drops
+
+
+def test_parsers_on_one_tokenizer_stream_independently(ergo):
+    """Two requests' parsers, fed delta by delta in turn, each parse their own output."""
+    request = _request(tools=WEATHER)
+    outputs = [_output(ergo), ids_of(ergo, "r", 2, "a", 0, "b", 1, "more", 2, "c", 100)]
+    alone = [_stream(_registered_parser(ergo, request), ergo, ids, request, ids_of(ergo, "\nAssistant", 0, 1))
+             for ids in outputs]
+    parsers = [_registered_parser(ergo, request) for _ in outputs]
+    got = [["", "", {}] for _ in outputs]
+    prompt = ids_of(ergo, "\nAssistant", 0, 1)
+    for step in range(max(map(len, outputs))):
+        for parser, ids, acc in zip(parsers, outputs, got):
+            if step >= len(ids):
+                continue
+            delta = parser.parse_delta(ergo.decode([ids[step]]), [ids[step]], request, prompt,
+                                       finished=step == len(ids) - 1)
+            if delta is None:
+                continue
+            acc[0] += delta.reasoning or ""
+            acc[1] += delta.content or ""
+            for call in delta.tool_calls or []:
+                entry = acc[2].setdefault(call.index, {"name": "", "arguments": ""})
+                entry["name"] += call.function.name or ""
+                entry["arguments"] += call.function.arguments or ""
+    assert [(r, c, list(calls.values())) for r, c, calls in got] == alone
+    assert alone[1] == ("rmore", "abc", [])

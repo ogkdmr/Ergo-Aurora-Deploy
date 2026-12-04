@@ -434,23 +434,6 @@ def _fragments(body):
 
 # ---------------------------------------------------------------- classify (vLLM) ----
 
-class _SharedVocab:
-    """The tokenizer, with one vocab for all parsers: ErgoTokenizer.get_vocab() copies its 262K entries, once per
-    parser engine, which made most of a replay's time (the parsers only read it)."""
-
-    def __init__(self, tok):
-        self._tok, self._vocab = tok, tok.get_vocab()
-
-    def get_vocab(self):
-        return self._vocab
-
-    def __len__(self):
-        return len(self._tok)
-
-    def __getattr__(self, name):
-        return getattr(self._tok, name)
-
-
 class Replayer:
     """Feeds raw outputs to the `ergo` parsers the way vLLM 0.26's server does."""
 
@@ -463,7 +446,6 @@ class Replayer:
         from vllm.sampling_params import SamplingParams
 
         self.tok = tokenizer or ErgoTokenizer.from_pretrained(model_dir)
-        self._ptok = _SharedVocab(self.tok)   # what the parsers and the detokenizer get
         self.server_cls = ParserManager.get_parser(tool_parser_name="ergo", reasoning_parser_name="ergo",
                                                    enable_auto_tools=True)
         self.sampling = SamplingParams(skip_special_tokens=False, max_tokens=1)
@@ -489,7 +471,7 @@ class Replayer:
 
         req = types.SimpleNamespace(sampling_params=self.sampling, prompt_token_ids=list(prompt_ids),
                                     prompt_embeds=None)
-        detok = SlowIncrementalDetokenizer(self._ptok, req)
+        detok = SlowIncrementalDetokenizer(self.tok, req)
         stopped = finish_reason == "stop" and bool(out_ids) and out_ids[-1] in self.stop_ids
         n = len(out_ids)
         cuts = range(chunk, n, chunk) if cuts is None else sorted(c for c in set(cuts) if 0 < c < n)
@@ -528,7 +510,7 @@ class Replayer:
         """(parser, request): the parser the server builds for a request with this body, after adjust_request."""
         request = self.request(body)
         kwargs = body.get("chat_template_kwargs") or {}
-        parser = self.server_cls(self._ptok, request.tools, chat_template_kwargs=kwargs, model_config=None)
+        parser = self.server_cls(self.tok, request.tools, chat_template_kwargs=kwargs, model_config=None)
         parser.adjust_request(request)
         return parser, request
 
@@ -538,7 +520,7 @@ class Replayer:
 
         request = self.request(body)
         kwargs = body.get("chat_template_kwargs") or {}
-        return ErgoParser(self._ptok, request.tools, chat_template_kwargs=kwargs), request
+        return ErgoParser(self.tok, request.tools, chat_template_kwargs=kwargs), request
 
     def replay(self, body, prompt_ids, out_ids, finish_reason, chunks):
         res = {}

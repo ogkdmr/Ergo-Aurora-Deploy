@@ -62,3 +62,16 @@ def test_incremental_detokenization_matches_decode(ergo):
         tokens += new
         text += delta
     assert text == ergo.decode(out)
+
+
+def test_what_the_model_defines_is_computed_once(ergo):
+    """The vocab, the special tokens and max_chars_per_token come from the SentencePiece model, which does not change
+    after load: they are built once and shared, as vLLM's cached tokenizers do (a fresh vocab copied 262K entries for
+    every parser engine, #20). Same values as before."""
+    sp = ergo.sp
+    assert ergo.get_vocab() is ergo.get_vocab()
+    assert ergo.get_vocab() == {sp.id_to_piece(i): i for i in range(sp.get_piece_size())}
+    specials = [i for i in range(sp.get_piece_size()) if sp.is_control(i) or sp.is_unknown(i)]
+    assert ergo.all_special_ids == specials and ergo.all_special_ids is ergo.all_special_ids
+    assert ergo.all_special_tokens == [sp.id_to_piece(i) for i in specials]
+    assert ergo.max_chars_per_token == max(len(sp.id_to_piece(i)) for i in range(sp.get_piece_size()))

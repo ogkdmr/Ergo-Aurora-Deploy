@@ -13,16 +13,20 @@ The server splits the work between two adapters of ErgoParser (vLLM's Delegating
 parses until reasoning ends, the tool adapter parses the rest. Both must give what ErgoParser alone gives, with no
 control-token text in any field (#20).
 """
+import copy
 import functools
 import json
+import weakref
 from collections.abc import Sequence
 
 from vllm.entrypoints.openai.engine.protocol import DeltaMessage
 from vllm.parser.engine.adapters import ParserEngineReasoningAdapter, ParserEngineToolAdapter
 from vllm.parser.engine.events import EventType, SemanticEvent
+from vllm.parser.engine.incremental_lexer import CONTENT_TERMINAL, IncrementalLexer
 from vllm.parser.engine.parser_engine import ParserEngine
 from vllm.parser.engine.parser_engine_config import ParserEngineConfig, ParserState, Transition
 from vllm.parser.engine.streaming_parser_engine import StreamingParserEngine
+from vllm.parser.engine.token_id_scanner import TokenIDScanner
 
 from .tokenizer import FUNCTION_END, FUNCTION_START, INTERACTION_START, REASONING_END, REASONING_START
 
@@ -101,6 +105,20 @@ class _ErgoStreamingEngine(StreamingParserEngine):
 
     hand_off = False
 
+    @classmethod
+    def for_parser(cls, config: ParserEngineConfig, tokenizer) -> "_ErgoStreamingEngine":
+        """A fresh engine sharing the tables vLLM derives from `config` and `tokenizer`, which are built once per
+        tokenizer. Both are immutable, and building the drop table from the tokenizer's 105 special tokens made half
+        the cost of an engine: there are two per parser, three parsers per streamed chat request (#20)."""
+        built = _ENGINES.setdefault(tokenizer, {})
+        if (entry := built.get(id(config))) is None or entry[0] is not config:
+            entry = built[id(config)] = (config, cls(config, tokenizer, vocab=tokenizer.get_vocab()))
+        engine = copy.copy(entry[1])   # shares config, the token-id and drop tables, the lexer shape
+        engine._scanner = TokenIDScanner(engine._resolved_token_ids, tokenizer)
+        engine._lexer = IncrementalLexer(engine._lexer._shape, content_terminal=CONTENT_TERMINAL)
+        engine.reset()
+        return engine
+
     def reset(self, initial_state: ParserState | None = None) -> None:
         super().reset(initial_state=initial_state)
         self.hand_off = False
@@ -118,6 +136,27 @@ class _ErgoStreamingEngine(StreamingParserEngine):
         return events
 
 
+# tokenizer -> {id(config): (config, prototype engine)}
+_ENGINES: "weakref.WeakKeyDictionary[object, dict[int, tuple[ParserEngineConfig, _ErgoStreamingEngine]]]" = \
+    weakref.WeakKeyDictionary()
+
+
+class _WithoutSpecialTokens:
+    """The tokenizer as vLLM 0.26's ParserEngine.__init__ sees it from ErgoParser: without special tokens, so the
+    engine it always builds (main lets a parser choose, `_streaming_engine_cls`) skips the drop table. ErgoParser
+    replaces that engine right away."""
+
+    def __init__(self, tokenizer) -> None:
+        self._tokenizer = tokenizer
+
+    @property
+    def all_special_tokens(self):
+        raise NotImplementedError   # vLLM's _build_drop_info then builds no drop table
+
+    def __getattr__(self, name):
+        return getattr(self._tokenizer, name)
+
+
 class ErgoParser(ParserEngine):
     def __init__(self, tokenizer, tools=None, **kwargs) -> None:
         kwargs.setdefault("parser_engine_config", ergo_config())
@@ -127,10 +166,9 @@ class ErgoParser(ParserEngine):
         chat_kwargs = kwargs.get("chat_template_kwargs") or {}
         thinking_off = chat_kwargs.get("enable_thinking", True) is False
         self._prompt_state: ParserState | None = ParserState.CONTENT if thinking_off else None
-        super().__init__(tokenizer, tools, **kwargs)
-        # vLLM 0.26's ParserEngine has no hook for the engine class (main has `_streaming_engine_cls`). The subclass
-        # adds no state, so the engine is retyped in place, as vLLM's get_cached_tokenizer retypes tokenizers.
-        self._engine.__class__ = _ErgoStreamingEngine
+        super().__init__(_WithoutSpecialTokens(tokenizer), tools, **kwargs)
+        self.model_tokenizer = tokenizer
+        self._engine = _ErgoStreamingEngine.for_parser(self.parser_engine_config, tokenizer)
 
     def adjust_initial_state_from_prompt(self, prompt_token_ids: Sequence[int]) -> None:
         """Start in content when the prompt tail closes reasoning (thinking off or a
