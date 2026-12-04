@@ -3,6 +3,8 @@ the xgrammar structural-tag tests are not ported, see README)."""
 import json
 
 import pytest
+
+pytest.importorskip("vllm", reason="needs vLLM (Aurora frameworks module)")
 from conftest import ids_of
 
 from vllm_ergo_xpu.parser import ErgoParser

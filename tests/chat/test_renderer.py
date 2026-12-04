@@ -6,7 +6,9 @@ import re
 from pathlib import Path
 
 import pytest
-from conftest import ctrl, ids_of, need_model_file
+
+pytest.importorskip("vllm", reason="needs vLLM (Aurora frameworks module)")
+from conftest import ids_of, need_model_file
 
 from vllm_ergo_xpu.renderer import DEFAULT_SYSTEM_PROMPT, encode_ergo_messages
 

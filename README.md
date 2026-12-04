@@ -46,14 +46,16 @@ Ergo architecture, from `config.json` and the upstream PR:
 
 | File | Purpose |
 |---|---|
-| `plugin/vllm_ergo_xpu/__init__.py` | Plugin entry point. Registers `ErgoConfig` with transformers/vLLM and `ErgoForCausalLM` with vLLM. |
+| `plugin/vllm_ergo_xpu/__init__.py` | Plugin entry point. Registers `ErgoConfig` with transformers/vLLM and `ErgoForCausalLM` with vLLM. Holds `__version__` and the supported vLLM range (`SUPPORTED_VLLM`); logs both at registration. |
 | `plugin/vllm_ergo_xpu/config.py` | `ErgoConfig` (copied from the upstream PR). |
 | `plugin/vllm_ergo_xpu/ops.py` | Plain-PyTorch FP32 reference versions of upstream's fused CUDA/Triton ops: RMSNorm, ReLU², interleaved RoPE, the residual-norm boundary. Also the `ERGO_TRITON` switch and the `ERGO_PROFILE_SCOPES` profiler ranges. |
 | `plugin/vllm_ergo_xpu/triton_ops.py` | Fused Triton kernels (used by default): residual-norm boundary, QK-norm + RoPE, per-expert norm + top-k gather, router. |
 | `plugin/vllm_ergo_xpu/moe.py` | MoE on the XPU MXFP4 grouped-GEMM kernel (`vllm_xpu_kernels.XpuFusedMoe`), with the per-expert norm inserted before `moe_gather`. Also does manual EP and the routing. |
 | `plugin/vllm_ergo_xpu/model.py` | Model and decoder layers, with pipeline-parallel support. Only the FP32 residual crosses stages. Includes a rank-local weight loader. |
 | `plugin/vllm_ergo_xpu/tokenizer.py`, `renderer.py`, `parser.py` | Chat support, all registered as `ergo`: SentencePiece `ErgoTokenizer`; chat renderer (messages → token IDs, matching `chat_template.jinja`); reasoning and tool-call parsers on vLLM's parser engine. |
-| `plugin/vllm_ergo_xpu-0.1.dist-info/` | Entry-point metadata. Putting `plugin/` on `PYTHONPATH` is enough; no `pip install` needed. |
+| `plugin/vllm_ergo_xpu-0.2.0.dist-info/` | Hand-written entry-point metadata, so that `plugin/` on `PYTHONPATH` works without `pip install` (see [Install the plugin](#install-the-plugin)). |
+| `pyproject.toml` | The `vllm-ergo-xpu` package: entry point, version from `__version__`, no dependencies. Also the ruff config. |
+| `tests/` | CPU tests (ops, config, packaging, probes, chat) and XPU tests (Triton kernels, MoE). `.github/workflows/ci.yml` runs ruff and the CPU tests that need no vLLM. |
 
 Key implementation details:
 - **Per-expert norm hook.** The stock XPU kernel fuses the weighted top-k sum, so `ErgoXpuFusedMoe` replays its steps
@@ -164,6 +166,8 @@ fingerprint. Debug-queue limits: one running and one queued job per user.
 git clone git@github.com:ogkdmr/Ergo-Aurora-Deploy.git && cd Ergo-Aurora-Deploy
 # 1. Weights (login node). Override MODEL / HF_HOME in scripts/env.sh or the environment.
 scripts/download.sh
+#    CPU tests, also on the login node (~20 s; the XPU tests skip):
+zsh -c 'source scripts/env.sh; rehash; PYTHONPATH=plugin python -m pytest -q tests'
 # 2. Get a node. Compute nodes do not accept SSH from login nodes, so use an interactive job.
 #    Wrapping it in screen keeps it alive if the terminal drops. ~5 min wait on debug.
 screen -S ergo
@@ -207,6 +211,58 @@ CONTROL pieces. Not ported from the upstream PR: xgrammar structural tags (force
 processor, structured outputs with this tokenizer. History tool-call arguments given as strings are re-serialized compactly
 (as upstream does), where `chat_template.jinja` pastes them verbatim. CPU tests: `tests/chat/`.
 
+## Install the plugin
+
+The plugin is a Python package, `vllm-ergo-xpu`. vLLM finds it through the entry point
+`vllm.general_plugins: ergo_xpu = vllm_ergo_xpu:register` and calls `register()` in every process, so nothing has to
+import it by hand. It declares no dependencies: the target env must already have **vLLM 0.26.x (XPU build)**, PyTorch XPU,
+triton-xpu, transformers and sentencepiece, as ALCF's `frameworks/2026.1.0` does, and `--no-deps` keeps pip from
+touching them. At registration the plugin logs `vllm-ergo-xpu <version> registered ... (vLLM <version>)`. It warns
+when vLLM is outside `SUPPORTED_VLLM` (`==0.26.*`), because it uses internal vLLM APIs.
+
+**Into an env.** The frameworks module is read-only, so install into an env built on it, or into the env a launcher
+stages. `--no-build-isolation` builds with that env's own setuptools, which must be version 77 or newer (the frameworks
+module has 79). Without the flag, pip downloads a suitable one, which needs network access.
+
+```bash
+source scripts/env.sh                                          # zsh: module load frameworks
+python -m venv --system-site-packages ~/.venvs/ergo-plugin     # sees the module's vLLM, torch, triton
+~/.venvs/ergo-plugin/bin/python -m pip install --no-deps --no-build-isolation .
+~/.venvs/ergo-plugin/bin/python scripts/check_plugin.py --installed   # preflight: OK, or what is wrong
+```
+
+`scripts/check_plugin.py` runs vLLM's own plugin loader. It fails unless Ergo's model, tokenizer, renderer and parsers
+get registered on a supported vLLM. `--installed` also requires the plugin and its entry point to come from that env's
+own site-packages, not from a checkout, a symlink or `.pth` file pointing at one, or a copy in the module's env.
+
+Serve with that env's python: `ERGO_PYTHON=~/.venvs/ergo-plugin/bin/python scripts/serve_ergo.sh` runs
+`<python> -m vllm.entrypoints.cli.main serve`, keeps this checkout off `PYTHONPATH`, and refuses to start if the
+preflight fails. `scripts/node.sh` also runs `ERGO_PYTHON`. `pbs_serve_probe.sh`'s `installed` variant serves from
+`ERGO_VENV`, which defaults to `~/.venvs/ergo-plugin`. Plain `vllm` on `PATH` is the module's script, pinned to the
+module's python, so it never sees the venv. Run pip without `PYTHONPATH=plugin`: with it, pip mistakes the checkout for
+the installed copy and does not remove the old version. A build leaves `build/` and `plugin/vllm_ergo_xpu.egg-info/`
+behind (gitignored, safe to delete).
+
+**From a checkout.** `scripts/node_env.sh`, which `scripts/node.sh` and `scripts/serve_ergo.sh` source, puts `plugin/`
+on `PYTHONPATH`; no install is needed. vLLM discovers plugins by entry point, not by import path, so
+`plugin/vllm_ergo_xpu-0.2.0.dist-info/` carries one: a hand-written copy of the metadata pip generates, which a test
+keeps in step with `pyproject.toml`. If the package is installed as well, the checkout wins: Python imports `plugin/`
+first and vLLM sees a single `ergo_xpu` entry point, so `register()` runs once per process (it is idempotent anyway).
+
+**Aegis and ExaForge.** Aegis stages a conda-pack env to node-local `/tmp` by MPI broadcast and runs every instance with
+`PYTHONNOUSERSITE=1`. Install the plugin into that env before packing it, so the staged env is self-contained, and drop
+`PYTHONPATH` from the model's `env` (`configs/ergo.yaml` points it at a checkout today):
+
+```bash
+<env>/bin/python -m pip install --no-deps --no-build-isolation <this checkout>   # then conda pack the env
+```
+
+With `frameworks_module`, where Aegis stages no env and its instances run the module's `vllm`, keep `PYTHONPATH`,
+preferably on a fixed snapshot instead of a live checkout: `pip install --no-deps --no-build-isolation --target <dir> .`
+writes the package and its metadata to `<dir>`. In either case, run `scripts/check_plugin.py` with the instance's python
+as a preflight, adding `--installed` for a staged env. ExaForge launches Ergo through Aegis configs, so it follows
+whichever the config uses.
+
 ## Serving agents (`vllm serve`)
 
 One node serves Ergo through vLLM's own OpenAI- and Anthropic-compatible server, so an endpoint can be the `BASE_URL`
@@ -214,7 +270,8 @@ of a coding agent:
 
 ```bash
 scripts/serve_ergo.sh            # on a compute node: TP=4 x PP=3, served model name "ergo", port 8000
-#   env: PORT, ERGO_MAX_MODEL_LEN (65536), ERGO_MAX_NUM_SEQS (64), ERGO_GRAPHS=1 (see the warning below);
+#   env: PORT, ERGO_MAX_MODEL_LEN (65536), ERGO_MAX_NUM_SEQS (64), ERGO_GRAPHS=1 (see the warning below),
+#   ERGO_PYTHON (serve a pip-installed plugin, see Install the plugin);
 #   extra args go to `vllm serve`, e.g. --kv-cache-dtype fp8
 # from other nodes: http://<host>.hsn.cm.aurora.alcf.anl.gov:8000 (set no_proxy for *.hsn.cm.aurora.alcf.anl.gov)
 ```
@@ -258,7 +315,9 @@ Prefill runs at about 3.3K tokens/s, so re-prefilling an evicted 60K context cos
 **Validate a deployment unattended:**
 `qsub -A <project> -v VARIANTS="eager fp8kv",TESTS=1,AGENTS=1,ERGO_MAX_MODEL_LEN=131072 scripts/pbs_serve_probe.sh`
 runs pytest on GPU, then for each server variant the API probe, ExaForge's smoke test, the headless agents (first
-variant only), the load test and the KV probe. Results go to `logs/serve/<jobid>/`, with `summary.txt` first.
+variant only), the load test and the KV probe. Results go to `logs/serve/<jobid>/`, with `summary.txt` first. The job
+exits 1 if the tests failed, a server died or stopped answering during any step, or a probe (API, smoke, bench, KV)
+exited non-zero. The variant `installed` serves a pip-installed plugin from `ERGO_VENV`.
 
 ## Gotchas
 

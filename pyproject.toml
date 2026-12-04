@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-ergo-xpu"
+dynamic = ["version"]
+description = "Out-of-tree vLLM plugin: Amazon Ergo on Intel XPU (ALCF Aurora)"
+license = "Apache-2.0"
+requires-python = ">=3.12"
+# None on purpose. vLLM 0.26.x (XPU build), torch, triton-xpu, transformers and sentencepiece come
+# from the target env (ALCF frameworks/2026.1.0), and pip must never replace them. Install with
+#   pip install --no-deps --no-build-isolation .
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/ogkdmr/Ergo-Aurora-Deploy"
+
+[project.entry-points."vllm.general_plugins"]
+ergo_xpu = "vllm_ergo_xpu:register"
+
+[tool.setuptools]
+package-dir = {"" = "plugin"}
+packages = ["vllm_ergo_xpu"]
+
+[tool.setuptools.dynamic]
+version = {attr = "vllm_ergo_xpu.__version__"}
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+# ruff's default rules (pyflakes, pycodestyle errors) minus three house-style choices:
+# one-line stdlib imports in scripts, short local lambdas, math-style names (I = intermediate size).
+ignore = ["E401", "E731", "E741"]

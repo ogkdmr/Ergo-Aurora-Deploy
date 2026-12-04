@@ -1,0 +1,4 @@
+Metadata-Version: 2.1
+Name: vllm-ergo-xpu
+Version: 0.2.0
+Summary: Hand-written so that PYTHONPATH=plugin finds the vLLM entry point; pip installs generate their own.

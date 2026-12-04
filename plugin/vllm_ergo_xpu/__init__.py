@@ -1,4 +1,26 @@
 """Out-of-tree vLLM plugin: Amazon Ergo on Intel XPU (Aurora)."""
+import logging
+
+__version__ = "0.2.0"
+
+# The plugin uses internal vLLM APIs (vllm_xpu_kernels ops, the parser engine, the renderer and
+# tokenizer registries, MODELS_CONFIG_MAP), which change between vLLM minor releases.
+SUPPORTED_VLLM = "==0.26.*"
+
+# A child of vLLM's logger, so messages share its handler, format and VLLM_LOGGING_LEVEL.
+logger = logging.getLogger("vllm.ergo_xpu")
+
+
+def supports_vllm(version: str) -> bool:
+    """Whether vLLM `version` is in SUPPORTED_VLLM. Dev and local builds count (0.26.1.dev0+g568afb3a1);
+    anything that is not a version string does not."""
+    from packaging.specifiers import SpecifierSet
+    from packaging.version import InvalidVersion, Version
+
+    try:
+        return SpecifierSet(SUPPORTED_VLLM).contains(Version(version), prereleases=True)
+    except (InvalidVersion, TypeError):
+        return False
 
 
 def _register_chat() -> None:
@@ -27,6 +49,15 @@ def _register_chat() -> None:
 
 
 def register() -> None:
+    """Entry point `vllm.general_plugins: ergo_xpu`. vLLM calls it in every process; idempotent."""
+    import vllm
+
+    # Before any vLLM API import: an incompatible vLLM may fail one, and should still get this warning.
+    vllm_version = getattr(vllm, "__version__", "unknown")
+    if not supports_vllm(vllm_version):
+        logger.warning(
+            "vllm-ergo-xpu %s supports vLLM %s, but this is vLLM %s. The plugin uses internal vLLM APIs, "
+            "so expect import or runtime errors.", __version__, SUPPORTED_VLLM, vllm_version)
     from transformers import AutoConfig
     from vllm import ModelRegistry
 
@@ -44,3 +75,5 @@ def register() -> None:
             "ErgoForCausalLM", "vllm_ergo_xpu.model:ErgoForCausalLM"
         )
     _register_chat()
+    logger.info("vllm-ergo-xpu %s registered ErgoForCausalLM and the ergo tokenizer, renderer and parsers "
+                "(vLLM %s)", __version__, vllm_version)

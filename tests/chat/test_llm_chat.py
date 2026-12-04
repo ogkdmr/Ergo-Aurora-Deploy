@@ -2,6 +2,8 @@
 engine core: config -> tokenizer_mode "ergo" -> ErgoRenderer -> InputProcessor. Needs only
 config.json, generation_config.json and tokenizer.model from $MODEL (no weights, no XPU)."""
 import pytest
+
+pytest.importorskip("vllm", reason="needs vLLM (Aurora frameworks module)")
 from conftest import MODEL, ids_of, need_model_file
 
 from test_renderer import _run_ergo

@@ -2,7 +2,7 @@
 """Measure how many long contexts an endpoint holds before vLLM preempts (issues #7, #15, #17).
 
 usage: kv_probe.py http://HOST:PORT [--model ergo] [--len 60000] [--levels 1,4,8,16]
-                   [--max-tokens 32] [--out kv.jsonl]
+                   [--max-tokens 32] [--out kv.jsonl] [--require-resident]
 
 For each level k, sends k concurrent /v1/completions requests, each with a distinct
 ~LEN-token prompt (no shared prefix, like independent agents). It polls /metrics every
@@ -17,8 +17,11 @@ decode_rate. Rows where peak_running < k are flagged `all_resident: false`, and 
 usage is not a capacity measurement (job 9158755 made this mistake with --max-tokens 32).
 Otherwise, peak usage divided by the resident tokens gives the effective KV cost per
 token. Stdlib only.
+
+Exits 1, after printing and writing every row, if any request failed, or with
+--require-resident (capacity runs) if any level did not hold all its contexts at once.
 """
-import argparse, json, re, threading, time, urllib.request
+import argparse, json, re, sys, threading, time, urllib.request
 
 WORDS = ("time year people way day man thing woman life child world school state family "
          "student group country problem hand part place case week company system program "
@@ -60,6 +63,8 @@ def main():
     ap.add_argument("--levels", default="1,4,8,16")
     ap.add_argument("--max-tokens", type=int, default=32)
     ap.add_argument("--out", default="")
+    ap.add_argument("--require-resident", action="store_true",
+                    help="capacity run: fail unless every level holds all its contexts at once")
     a = ap.parse_args()
     base = a.base.rstrip("/")
     rows = []
@@ -91,7 +96,9 @@ def main():
     if a.out:
         with open(a.out, "w") as f:
             f.write("\n".join(json.dumps(r) for r in rows) + "\n")
+    failed = any(r["errors"] for r in rows) or (a.require_resident and not all(r["all_resident"] for r in rows))
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

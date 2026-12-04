@@ -24,7 +24,8 @@ def render(ids: list[int]) -> str:
     out, buf = [], []
     for i in ids:
         if sp.is_control(i):
-            out.append(sp.decode(buf)); buf = []
+            out.append(sp.decode(buf))
+            buf = []
             out.append({END_THINK: "\n</think>\n", EOT: "<|eot|>"}.get(i, f"<{sp.id_to_piece(i)}>"))
         else:
             buf.append(i)

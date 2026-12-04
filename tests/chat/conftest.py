@@ -2,16 +2,22 @@
 
 `tiny` is a small SentencePiece model trained like the released one (CONTROL framing
 pieces, byte fallback), as in vLLM PR #71117's tests. `ergo` is the real tokenizer from
-$MODEL; tests using it are skipped when tokenizer.model is missing.
+$MODEL; tests using it are skipped when tokenizer.model is missing. All of them run vLLM's own
+tokenizer, renderer and parser code, so each test module skips itself where vLLM is not installed
+(e.g. CI). This file imports neither vLLM nor sentencepiece at load time: pytest loads it before
+collection when tests/chat is named on the command line, and a skip raised here would crash it.
 """
+from __future__ import annotations
+
 import io
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
-import sentencepiece as spm
 
-from vllm_ergo_xpu.tokenizer import CONTROL_PIECES, ErgoTokenizer
+if TYPE_CHECKING:
+    from vllm_ergo_xpu.tokenizer import ErgoTokenizer
 
 MODEL = os.environ.get("MODEL", "/lus/flare/projects/ModCon/ogokdemir/models/Ergo")
 _CORPUS = [
@@ -24,12 +30,17 @@ _CORPUS = [
 ]
 
 
-def make_tiny_tokenizer(directory: Path, control_symbols=CONTROL_PIECES) -> ErgoTokenizer:
+def make_tiny_tokenizer(directory: Path, control_symbols=None) -> ErgoTokenizer:
+    import sentencepiece as spm
+
+    from vllm_ergo_xpu.tokenizer import CONTROL_PIECES, ErgoTokenizer
+
+    symbols = CONTROL_PIECES if control_symbols is None else control_symbols
     model = io.BytesIO()
     spm.SentencePieceTrainer.train(
         sentence_iterator=iter(_CORPUS * 50), model_writer=model, vocab_size=400, model_type="bpe",
         add_dummy_prefix=False, normalization_rule_name="identity", remove_extra_whitespaces=False,
-        byte_fallback=True, control_symbols=list(control_symbols), pad_id=0, eos_id=1, bos_id=2, unk_id=3,
+        byte_fallback=True, control_symbols=list(symbols), pad_id=0, eos_id=1, bos_id=2, unk_id=3,
         hard_vocab_limit=False, character_coverage=1.0, minloglevel=2)
     (directory / "tokenizer.model").write_bytes(model.getvalue())
     return ErgoTokenizer.from_pretrained(directory)
@@ -61,5 +72,7 @@ def tiny(tmp_path_factory) -> ErgoTokenizer:
 
 @pytest.fixture(scope="session")
 def ergo() -> ErgoTokenizer:
+    from vllm_ergo_xpu.tokenizer import ErgoTokenizer
+
     need_model_file("tokenizer.model")
     return ErgoTokenizer.from_pretrained(MODEL)
