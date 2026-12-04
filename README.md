@@ -313,8 +313,8 @@ Prefill runs at about 3.3K tokens/s, so re-prefilling an evicted 60K context cos
 `qsub -A <project> -v VARIANTS="eager fp8kv",TESTS=1,AGENTS=1,ERGO_MAX_MODEL_LEN=131072 scripts/pbs_serve_probe.sh`
 runs pytest on GPU, then for each server variant the API probe, ExaForge's smoke test, the headless agents (first
 variant only), the load test and the KV probe. Results go to `logs/serve/<jobid>/`, with `summary.txt` first. The job
-exits 1 if the tests, a server, the API probe or the smoke test failed; the variant `installed` serves a pip-installed
-plugin from `ERGO_VENV`.
+exits 1 if the tests failed, a server died or stopped answering during any step, or a probe (API, smoke, bench, KV)
+exited non-zero. The variant `installed` serves a pip-installed plugin from `ERGO_VENV`.
 
 ## Gotchas
 
