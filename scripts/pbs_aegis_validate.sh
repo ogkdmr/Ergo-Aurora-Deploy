@@ -7,9 +7,11 @@
 #PBS -j oe
 # Validate launching Ergo through Aegis (MPI-broadcast staging, then vllm serve), unattended.
 # Submit from the repo root:
-#   qsub -A <project> [-v AEGIS_ENV=<env>,AEGIS_CONFIG=<yaml>,EXAFORGE=<repo>] scripts/pbs_aegis_validate.sh
-# Steps: `aegis launch` in this allocation -> scripts/probe_api.py and ExaForge
-# `vllm_probe.py smoke --expect-reasoning` against the endpoint -> shutdown.
+#   qsub -A <project> [-v AEGIS_ENV=<env>,AEGIS_CONFIG=<yaml>,EXAFORGE=<repo>,SERVED=<name>] scripts/pbs_aegis_validate.sh
+# Steps: `aegis launch` in this allocation -> on EVERY endpoint, ExaForge `vllm_probe.py smoke`
+# (plus, for Ergo, scripts/probe_api.py and `--expect-reasoning`) -> shutdown.
+# SERVED is the served model name (default ergo). For another model, e.g. the gpt-oss
+# regression: -v AEGIS_CONFIG=$HOME/wt/aegis-ergo/configs/gpt_oss_module.yaml,SERVED=openai/gpt-oss-120b
 # Results: logs/aegis/<jobid>/ (summary.txt first).
 REPO=${PBS_O_WORKDIR:-${0:A:h:h}}
 OUT=$REPO/logs/aegis/${PBS_JOBID%%.*}
@@ -17,7 +19,7 @@ mkdir -p $OUT && cd $OUT
 S=$OUT/summary.txt
 AEGIS_ENV=${AEGIS_ENV:-$HOME/.conda/envs/aegis-ergo}
 AEGIS_CONFIG=${AEGIS_CONFIG:-$HOME/wt/aegis-ergo/configs/ergo.yaml}
-EXAFORGE=${EXAFORGE:-$HOME/wt/exaforge-ergo}
+EXAFORGE=${EXAFORGE:-$HOME/wt/exaforge-int}   # a checkout of ExaForge main
 PY=$AEGIS_ENV/bin/python
 export no_proxy=localhost,127.0.0.1,.hsn.cm.aurora.alcf.anl.gov NO_PROXY=$no_proxy
 step() { echo "### $1 $(date +%T)" | tee -a $S; }
@@ -38,16 +40,25 @@ if [[ $rc != 0 || ! -s $OUT/endpoints.txt ]]; then
   echo "no healthy endpoint; see aegis_launch.log and the run dir logs" | tee -a $S
   exit 1
 fi
-EP=$(head -1 $OUT/endpoints.txt)
-echo "endpoint $EP" | tee -a $S
-
-step "probe_api"
-$PY $REPO/scripts/probe_api.py http://$EP --out $OUT/probe_api.json > $OUT/probe_api.log 2>&1
-grep -E "^(PASS|FAIL)" $OUT/probe_api.log | cut -c1-150 >> $S
-
-step "ExaForge vllm_probe smoke --expect-reasoning"
-$PY $EXAFORGE/scripts/vllm_probe.py smoke http://$EP ergo --expect-reasoning > $OUT/exaforge_smoke.log 2>&1
-echo "exit $?" >> $S; tail -8 $OUT/exaforge_smoke.log >> $S
+SERVED=${SERVED:-ergo}
+echo "endpoints: $(wc -l < $OUT/endpoints.txt) ($(paste -sd' ' $OUT/endpoints.txt))" | tee -a $S
+fails=0
+while read -r EP; do
+  [[ -z $EP ]] && continue
+  tag=${EP//[:\/]/_}
+  if [[ $SERVED == ergo ]]; then
+    step "probe_api $EP"
+    $PY $REPO/scripts/probe_api.py http://$EP --out $OUT/probe_api_$tag.json > $OUT/probe_api_$tag.log 2>&1 || fails=$((fails+1))
+    grep -E "^(PASS|FAIL)" $OUT/probe_api_$tag.log | cut -c1-150 >> $S
+    SMOKE=(--expect-reasoning)
+  else
+    SMOKE=()
+  fi
+  step "ExaForge vllm_probe smoke $EP ($SERVED ${SMOKE[*]})"
+  $PY $EXAFORGE/scripts/vllm_probe.py smoke http://$EP $SERVED $SMOKE > $OUT/exaforge_smoke_$tag.log 2>&1 || fails=$((fails+1))
+  echo "exit $?" >> $S; tail -6 $OUT/exaforge_smoke_$tag.log >> $S
+done < $OUT/endpoints.txt
+echo "probe failures: $fails" | tee -a $S
 
 step "shutdown"
 $AEGIS_ENV/bin/aegis shutdown --endpoints-file $OUT/endpoints.txt > $OUT/aegis_shutdown.log 2>&1
