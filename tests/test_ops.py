@@ -45,3 +45,20 @@ def test_interleaved_rope_matches_naive():
         for h in range(x.shape[1]):
             ref = torch.tensor(naive_rope(x[t, h].tolist(), pos, theta), dtype=torch.float64)
             torch.testing.assert_close(out[t, h].double(), ref, rtol=0, atol=1e-5)
+
+
+def test_rope_tables_are_shared_by_layers_with_the_same_settings():
+    """One table per (head_dim, theta, max_pos, device): 48 local layers with their own copies cost ~1 GiB per
+    tile at 128K positions and ~8 GiB at 1M, all taken from the KV cache (job 9159947)."""
+    a, b = ops.InterleavedRope(64, 1e6, 2048), ops.InterleavedRope(64, 1e6, 2048)
+    ca, sa = a.tables(torch.device("cpu"))
+    cb, sb = b.tables(torch.device("cpu"))
+    assert ca.data_ptr() == cb.data_ptr() and sa.data_ptr() == sb.data_ptr()
+    assert ca.shape == (2048, 32) and ca.dtype == torch.float32
+    for other in (ops.InterleavedRope(64, 1e4, 2048), ops.InterleavedRope(64, 1e6, 1024),
+                  ops.InterleavedRope(128, 1e6, 2048)):   # a different setting gets its own table
+        c, _ = other.tables(torch.device("cpu"))
+        assert c.data_ptr() != ca.data_ptr()
+    x = torch.randn(3, 2, 64, generator=torch.Generator().manual_seed(1))
+    pos = torch.tensor([0, 5, 2047])
+    torch.testing.assert_close(a(pos, x), b(pos, x), rtol=0, atol=0)
