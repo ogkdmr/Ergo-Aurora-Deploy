@@ -5,16 +5,17 @@
 #PBS -q debug
 #PBS -N ergo_serve
 #PBS -j oe
-# End-to-end serving check for agent harnesses (issues #2, #3, #6, #7, #15, #17).
+# End-to-end serving check for agent harnesses (issues #2, #3, #6, #7, #15, #16, #17).
 # Submit from the repo root:
 #   qsub -A <project> -v VARIANTS="eager graphs graphs_fp8kv",TESTS=1,AGENTS=1 scripts/pbs_serve_probe.sh
 #   qsub -A <project> -v VARIANTS=quality,AGENTS=0 scripts/pbs_serve_probe.sh   # needles, numerics: BF16 vs FP8 KV
+#   qsub -A <project> -v VARIANTS=agent_bench,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh   # agent workload
 # Per variant: `vllm serve` (scripts/serve_ergo.sh) -> per-protocol probe (scripts/probe_api.py)
 # -> ExaForge tool-call smoke -> [headless agents, first variant only, AGENTS=1] -> ExaForge
 # shared-prefix load test (BENCH_LEVELS) -> long-context KV probe (scripts/kv_probe.py,
 # KV_LEN x KV_LEVELS) -> prefill TTFT -> quality run and comparison -> needle grid (scripts/needle_probe.py,
-# scripts/quality_probe.py) -> /metrics snapshot; each variant runs its STEPS of these. A variant whose
-# server dies is skipped.
+# scripts/quality_probe.py) -> agent workload (scripts/agent_bench.py) -> /metrics snapshot; each variant
+# runs its STEPS of these. A variant whose server dies is skipped.
 # Variants: eager | fp8kv (--kv-cache-dtype fp8) | graphs (XPU decode graphs) |
 #   graphs_long (graphs + one ~22K-token request: the long-context hang repro) | graphs_fp8kv |
 #   graphs_cc (graphs + concurrent 22K requests + Claude Code, request logging on) | eager_conc |
@@ -26,10 +27,15 @@
 #   needle_long (the needle grid alone at ERGO_MAX_MODEL_LEN, default Ergo's full 1048576; e.g.
 #   NEEDLE_LENGTHS=256k,512k,1000k NEEDLE_DEPTHS=0.5 NEEDLE_TIMEOUT=2700).
 #   A quality variant compares its run with the baseline run QUALITY_BASE (default: this job's
-#   quality_bf16), which runs twice for the run-to-run noise floor unless QUALITY_NOISE=0.
+#   quality_bf16), which runs twice for the run-to-run noise floor unless QUALITY_NOISE=0. |
+#   agent_bench / agent_bench_fp8 (#15, #16: BF16 / FP8 KV; scripts/agent_bench.py runs AGENT_LEVELS concurrent
+#   coding-agent sessions, default "8 16 32 64" (spaces: qsub -v splits on commas), AGENT_BUDGET s per level
+#   (540), workload seed AGENT_SEED (1); more agent_bench.py flags in AGENT_ARGS. The server runs at
+#   ERGO_MAX_MODEL_LEN 131072, as Aegis's 2-node config does, and reports each request's cached tokens and
+#   timings. With TESTS=0,AGENTS=0: ~8 min to start, then 4 x 9 min, so ~47 min in all).
 # Results: logs/serve/<jobid>/<variant>/ (summary.txt at the top level first).
 # Exit status: 1 if the tests failed, a variant's server died or stopped answering during any step, a
-# probe step (API probe, ExaForge smoke or bench, KV probe, needle or quality probe) exited non-zero, a
+# probe step (API probe, ExaForge smoke or bench, KV probe, needle, quality or agent probe) exited non-zero, a
 # quality comparison had nothing to compare, or a variant is unknown (all listed at the end of summary.txt);
 # the agents' exit codes are only recorded, and so are failed needles and DRIFT verdicts (findings, not
 # broken steps). PORT (8000) is the port.
@@ -157,6 +163,18 @@ run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, VENV (the server's own e
     grep -v '^#' $V/needle.log | tail -n 30 | cut -c1-160 >> $S
     after_step $v "needle probe" $rc || return 1
   fi
+  if has_step agentbench; then   # agent workload (#15, #16): concurrent multi-turn sessions with tools, per level
+    local levels=${${AGENT_LEVELS:-8 16 32 64}// /,} budget=${AGENT_BUDGET:-540}
+    step "[$v] agent_bench (sessions $levels, $budget s per level${AGENT_ARGS:+, $AGENT_ARGS})"
+    # the bench stops each level at its budget; this bound (plus settling and the JIT warmup) only catches a hang
+    timeout $(( ${#${(s:,:)levels}} * (budget + 90) + 300 )) python3 scripts/agent_bench.py http://localhost:$PORT \
+        --levels $levels --budget $budget --seed ${AGENT_SEED:-1} ${=AGENT_ARGS} --out $V/agent_bench.jsonl \
+        > $V/agent_bench.log 2>&1
+    rc=$?
+    sed -n '/^sessions  turns/,/^$/p; /^sessions  context/,/^$/p; /^agent_bench:/p' $V/agent_bench.log \
+        | cut -c1-200 >> $S
+    after_step $v "agent_bench" $rc || return 1
+  fi
 
   curl -sf -m 10 localhost:$PORT/metrics > $V/metrics.txt || fail "[$v] /metrics (curl exit $?)"
   grep -E "^vllm:(prefix_cache_(hits|queries)_total|num_preemptions_total)" $V/metrics.txt >> $S
@@ -255,6 +273,9 @@ run_agents() {  # $1 = variant dir
 
 VARIANTS=(${=VARIANTS:-eager})
 VARIANTS=(${VARIANTS/#%quality/quality_bf16 quality_fp8}); VARIANTS=(${=VARIANTS})   # the `quality` pair
+# agent_bench servers report per request its cached prompt tokens (the prefix reuse of each turn) and its queue
+# and prefill times; neither changes how the server schedules or computes
+AGENT_SERVE=(--enable-prompt-tokens-details --enable-per-request-metrics)
 for v in $VARIANTS; do
   unset ERGO_PYTHON   # only the `installed` variant sets it
   VENV=()             # env settings for this variant's server only (env(1) assignments)
@@ -276,6 +297,8 @@ for v in $VARIANTS; do
     quality_torch) ERGO_GRAPHS=0; EXTRA=(); STEPS="quality"; VENV=($QLEN ERGO_TRITON=0);;  # Triton vs torch ops
     needle_long)  ERGO_GRAPHS=0; EXTRA=(); STEPS="needle"   # largest single context (#7): Ergo's full 1M
                   VENV=(ERGO_MAX_MODEL_LEN=${ERGO_MAX_MODEL_LEN:-1048576});;   # e.g. NEEDLE_LENGTHS=256k,512k,1000k
+    agent_bench)  ERGO_GRAPHS=0; EXTRA=($AGENT_SERVE); STEPS="agentbench"; VENV=($QLEN);;   # 1-node baseline (#15)
+    agent_bench_fp8) ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8 $AGENT_SERVE); STEPS="agentbench"; VENV=($QLEN);;
     *) fail "unknown variant $v"; continue;;
   esac
   export ERGO_GRAPHS
