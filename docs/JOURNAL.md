@@ -376,3 +376,34 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
     against `serve_ergo.sh`.
   - Repeat step 2 with `--hf-overrides '{"head_dtype": "float32"}'`, to separate the BF16 head from the rest.
   - Put the numbers in the README table that #6 asks for.
+
+## 2026-12-04: the transformers comparison as one node job; FP32 logits; a zero-fill switch (#6; branch `hfref-job`)
+- **Branch.** `hfref-job` is `quality-probes` plus a merge of `hf-reference`. The journal was the only conflict, and
+  both entries are kept.
+- **`qsub -A <project> -v VARIANTS=hfref,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh`.** Before any server starts,
+  `hf_reference_logits.py` builds the reference on tile 0 alone (`ZE_AFFINITY_MASK=0`, the ergo-ref venv, at most
+  `HFREF_TIMEOUT` 1500 s). Then two servers each get the reference's token ids as prompt-logprob requests:
+  `hfref_bf16` (the plugin as served) and `hfref_fp32head` (FP32 logits).
+  - `summary.txt` gives, per prompt and for all: top-1 agreement, and |Δlogprob| of the next token and of the shared
+    top-k.
+  - A failed reference skips both servers. `HFREF_REFERENCE=<hf_ref.json>` reuses an earlier job's reference.
+- **FP32 logits need no plugin change.** `--hf-overrides '{"head_dtype":"float32"}'` sets `model_config.head_dtype`.
+  vLLM's `LogitsProcessor`, which is the plugin's `compute_logits`, then runs the BF16 head on FP32 operands: BF16
+  products with FP32 accumulation and output, as transformers does.
+  - `tests/test_fp32_head.py` checks this through the plugin's own `ErgoForCausalLM` on CPU. By default the logits
+    are BF16; with the override they are bit for bit `F.linear(h.float(), W.float())`.
+  - On XPU the cast copies the head's shard to FP32 every step: 2 GiB per last-stage tile.
+- **`ERGO_ZERO_MOE_BUFFERS=1`** (off by default; a flag in `ops.py`, two lines in `moe.py`, kept small for `nan-hunt`):
+  both grouped GEMMs write into `torch.zeros`, so the NaN hunt can A/B it. The torch path already zero-fills GEMM2.
+  `tests/test_moe_zero_buffers.py` runs the real `ErgoXpuFusedMoe.__call__` on CPU against fake XPU ops.
+- **`hf_reference_logits.py`:** a request vLLM fails (job 9159870's NaN 400) is now that prompt's row. The other
+  prompts are still compared, and the script exits 1.
+- **Budget** (one debug hour, `TESTS=0 AGENTS=0`): ~35 min.
+  - The reference takes 10-15 min: 626 GB at ~2 GB/s, then dequantization and the forward.
+  - Each server takes ~8.5 min to become healthy (511 s in job 9159870), each comparison under a minute, each stop
+    ~1.5 min.
+  - If the reference runs into its timeout, the job takes ~50 min.
+- **Tests:** CPU suites green before each commit: frameworks, exaforge-env with `PYTHONPATH=plugin`, and
+  `tests/reference` with the ergo-ref venv. The job tests drive the real script against fake servers and a fake
+  reference step.
+- **Next:** run the job. Then put its numbers in the README table that #6 asks for.
