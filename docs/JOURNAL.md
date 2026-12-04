@@ -434,3 +434,48 @@ plan and journal live in `plans/swarm.md`). This repo provides the vLLM plugin, 
   `tests/reference` with the ergo-ref venv. The job tests drive the real script against fake servers and a fake
   reference step.
 - **Next:** run the job. Then put its numbers in the README table that #6 asks for.
+
+## 2026-12-04: a tool-call probe for the swarm's two failures (#20; branch `toolcall-probe`)
+- **Why:** in job 9159761, OpenClaude's toy-027 answered with half a call, `{"command":"printf '%s' 'swarm' | rev","description":"Reverse the word swarm"}}`. Codex's toy-009 and toy-024 ran the tool and then ended with no agent message (359 and 122 output tokens). The servers logged nothing, so telling the model from the parser needs raw outputs with their control tokens.
+- **Request set** (`scripts/data/toolcall_requests.jsonl`, 6 requests): turn 1 and the turn after one tool result, for OpenClaude 0.1.7 (chat completions), Codex 0.173.0 (Responses) and Claude Code 2.1.335 (Messages).
+  - Captured by running each CLI once through `exaforge swarm run`, with the job's own swarm code (`~/wt/exaforge-scale`) and the very item that failed. The endpoint was a recording mock adapted from ExaForge's real-harness mock. It answers turn 1 as vLLM with the ergo parsers would: reasoning, then the call, with the arguments Ergo wrote in toy-027.
+  - Converted with vLLM's own code: `construct_input_messages` and `construct_tool_dicts` for Responses, `AnthropicServingMessages._convert_anthropic_to_openai_request` for Messages. The workdir paths in the prompts were renamed to the swarm's.
+  - **They render to the failed tasks' own prompts:** openclaude-turn1 is 3170 tokens (toy-027's `input_tokens`) and claude_code-turn1 3310 (toy-005's). codex-turn1 is 4906; toy-028, a single-turn Codex task, had 4912.
+  - **What is lost:** Codex request fields with no chat equivalent (`include`, `store`, `prompt_cache_key`, `parallel_tool_calls`, item ids). Also, turn 2's history holds a one-sentence stand-in reasoning where Ergo's was about 300 tokens: the swarm counted 10192 prompt tokens over toy-009's two turns, 9906 here.
+- **Sampling, the issue's question:** none of the three CLIs sends temperature or top_p, so `generation_config.json` applies: 1.0 and 0.99. They send only output limits: OpenClaude `max_completion_tokens` 32000, Claude Code `max_tokens` 32000 with effort high, Codex nothing. Thinking stays on for all three. Whether the rates depend on sampling is a second run with `--temperature` or `--top-p`.
+- **`scripts/toolcall_probe.py`:**
+  - `run` (stdlib) renders each request with `/tokenize`, which uses the chat renderer. It then samples `/v1/completions` on those ids with `skip_special_tokens: false` and `return_token_ids`, both checked in the 0.26 source.
+  - Samples run `--parallel` at a time, interleaved, and a `--time-budget` stops new ones. Each line is written as soon as it is known.
+  - `--ctrl-logprobs` (`logprob_token_ids`) is off by default: logprobs have not run on the XPU server yet, and a crash there would cost the capture.
+  - `classify` classes each output from its token ids alone. It replays the output through the server's real composition: vLLM's `SlowIncrementalDetokenizer` makes the deltas, and `ParserManager`'s DelegatingParser parses them. The replay runs one token per delta, in merged deltas of 2, 3, 5 and 8 tokens (a busy server merges them in `RequestOutputCollector`), non-streaming, as Responses' final parse with the streamed parser, and through ErgoParser alone. It reports what each path lost and what each agent received.
+- **Findings on CPU** (synthetic outputs in the real tokenizer's ids):
+  - **toy-027 reproduced byte for byte.** `<ctrl3>{"name":"Bash","arguments":<ctrl2>{"command":...}}<ctrl4><ctrl100>` is 31 tokens, the task's `output_tokens` exactly. The stream gives reasoning `<ctrl3>{"name":"Bash","arguments":` and content equal to OpenClaude's answer.
+    - The canonical tokenization merges `":{"` into one token, so the model wrote `":` and `{"` around `<ctrl2>`, which the count also needs.
+    - Reading: the model opened the call while still reasoning and closed reasoning inside the call body. The parser follows its transitions: a `<ctrl3>` in reasoning starts no call (the server keeps it as text in reasoning), and a `<ctrl4>` in content is dropped, so no call is made.
+  - **The server leaks control-token text where ErgoParser alone does not.** The server's DelegatingParser runs the reasoning adapter with `skip_tool_parsing`, which keeps control tokens as text:
+    - `<ctrl3>` and `<ctrl4>` inside reasoning stay in `reasoning`.
+    - When a streamed turn ends in reasoning, `<ctrl100>` is appended to its reasoning.
+    - Non-streaming, and in `response.completed`, a stray `<ctrl4>` or `<ctrl0>` in content stays in `content`. The cause: when the tool pass finds no call, the delegating parser returns the reasoning pass's content.
+  - **Merged deltas misplace reopened reasoning.** Say one delta holds `<ctrl2>` and then `<ctrl1>`. The handoff passes the tool adapter the reasoning pass's content text, without the `<ctrl1>` it consumed, but with all the delta's ids. The scanner defers that anchor, and the rest is misplaced: `r<ctrl2>a<ctrl1>more<ctrl2>b` gives content `amore<ctrl2>b` instead of reasoning `rmore` and content `ab`.
+  - **A call body that is not JSON** streams as the call with empty arguments. Non-streaming, its arguments are the whole raw body.
+  - **A turn without `<ctrl2>`** gives reasoning only on every path, which is Codex's "no last agent message". The Codex CLI never showed the reasoning, so only node data can say whether this caused toy-009 and toy-024.
+  - **Strict xfails:** these bugs are 10 strict xfails in `tests/chat/test_toolcall_classify.py`. The parser is unchanged on this branch.
+  - **Side findings:**
+    - `ErgoTokenizer.get_vocab()` copies 262K entries, 8.4 ms on a login node. One server parser costs 19.3 ms, and a streamed chat request builds two: about 40 ms of synchronous API-server CPU per request.
+    - Responses usage reports `reasoning_tokens` 0, as Codex showed. vLLM counts the tokens between `<ctrl1>` and `<ctrl2>` in the output, but Ergo's `<ctrl1>` is in the prompt.
+- **`pbs_serve_probe.sh` variant `toolcall`:**
+  - Serves eagerly at the swarm's 65536 tokens, samples up to `TOOLCALL_N` (500) per request, 64 at a time, for at most `TOOLCALL_BUDGET` (720) s, then classifies.
+  - It is self-contained: one step line, one function and one case line, placed away from the lines that `quality-probes` changes.
+- **Tests:** 51 new.
+  - 26 stdlib tests run in CI: one per class with the real control ids, the judge, `run` against a stub, and the request set.
+  - 23 in `tests/chat`: the classes replayed on the real tokenizer, the toy-027 reproduction, the 10 xfails, `run` then `classify` through the CLI, and the request set through `TokenizeChatRequest`.
+  - 2 job tests: a failed probe fails the variant, and an end-to-end run against a fake Ergo.
+- **Budget for `VARIANTS=toolcall,TESTS=0,AGENTS=0`** (estimated, about 25 min):
+  - Cold start: 9–10 min.
+  - Capture: at most 12 min. With the swarm's 30–100-token turns at about 300 tok/s aggregate, 3000 samples may finish sooner.
+  - Classification: about 0.05 s per output, 2–3 min for 3000.
+  - Stop: about 1.5 min.
+- **Next:**
+  - Run it on a debug node.
+  - Read the class rates, per harness and turn, and the control-token examples.
+  - Then decide between a parser fix and a tolerant recovery. If `<ctrl3>` in reasoning ends reasoning and starts a call, the call must also drop a `<ctrl2>` that falls inside its body, which toy-027 had.

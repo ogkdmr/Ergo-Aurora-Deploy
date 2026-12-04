@@ -138,6 +138,7 @@ run_variant() {  # $1 = variant name; uses ERGO_GRAPHS, VENV (the server's own e
     after_step $v "kv_probe capacity" $rc || return 1
   fi
   if has_step agents; then run_agents $V; after_step $v agents 0 || return 1; fi
+  if has_step toolcall; then toolcall_steps $v $V || return 1; fi
   if has_step kv; then
   step "[$v] kv_probe (${KV_LEN:-60000}-token contexts x ${KV_LEVELS:-1,16})"
   python3 scripts/kv_probe.py http://localhost:$PORT --len ${KV_LEN:-60000} --levels ${KV_LEVELS:-1,16} \
@@ -247,6 +248,33 @@ server_is_ours() {  # every process listening on $PORT is in the session that se
   for p in $pids; do [[ $(ps -o sid= -p $p | tr -d ' ') == $SPID ]] || return 1; done
 }
 
+# Variant toolcall (#20): scripts/toolcall_probe.py samples the agent request set (scripts/data/
+# toolcall_requests.jsonl: OpenClaude, Codex and Claude Code, turn 1 and the turn after a tool result) at the
+# harnesses' sampling, up to TOOLCALL_N (500) times each, TOOLCALL_PARALLEL (64) at a time, for at most
+# TOOLCALL_BUDGET (720) s, keeping the raw output ids; TOOLCALL_ARGS adds probe options (e.g. --ctrl-logprobs).
+# Then it classifies them and replays them through the parser (toolcall_classes.txt, toolcall_report.json; about
+# 0.05 s per output, at most TOOLCALL_CLASSIFY_TIMEOUT s; rerun `classify` offline if it ran out). A failed probe
+# or classification fails the job; the classes are findings.
+toolcall_steps() {  # $1 = variant, $2 = its dir; 1 if the server died
+  local v=$1 V=$2 budget=${TOOLCALL_BUDGET:-720}
+  step "[$v] toolcall_probe run (n ${TOOLCALL_N:-500} per request, ${TOOLCALL_PARALLEL:-64} at a time, ${budget} s)"
+  timeout $(( budget + 900 )) python3 scripts/toolcall_probe.py run http://localhost:$PORT --n ${TOOLCALL_N:-500} \
+      --parallel ${TOOLCALL_PARALLEL:-64} --time-budget $budget ${=TOOLCALL_ARGS} --out $V/toolcall_raw.jsonl \
+      > $V/toolcall_run.log 2>&1
+  local rc=$?
+  grep -E "^(WARNING|done)|: [0-9]+ outputs" $V/toolcall_run.log | cut -c1-200 >> $S
+  grep -c "^ERROR" $V/toolcall_run.log | sed 's/^/request errors: /' >> $S
+  after_step $v "toolcall probe" $rc || return 1
+  grep -q '"type": "output"' $V/toolcall_raw.jsonl 2>/dev/null || { echo "[$v] no raw outputs to classify" >> $S; return 0; }
+  step "[$v] toolcall_probe classify"
+  PYTHONPATH=$REPO/plugin${PYTHONPATH:+:$PYTHONPATH} timeout ${TOOLCALL_CLASSIFY_TIMEOUT:-900} python3 \
+      scripts/toolcall_probe.py classify $V/toolcall_raw.jsonl --json $V/toolcall_report.json > $V/toolcall_classes.txt 2>&1
+  rc=$?
+  sed -n '/^classified/,/^## examples/p' $V/toolcall_classes.txt | grep -v '^## examples' | cut -c1-240 >> $S
+  (( rc )) && fail "[$v] toolcall classify (exit $rc, see $v/toolcall_classes.txt)"
+  return 0
+}
+
 stop_server() {  # bounded: SIGTERM the server's process group, SIGKILL after 60 s
   kill -TERM -- -$SPID 2>/dev/null
   local i; for i in {1..30}; do kill -0 -- -$SPID 2>/dev/null || break; sleep 2; done
@@ -312,6 +340,7 @@ for v in $VARIANTS; do
     eager_conc)   ERGO_GRAPHS=0; EXTRA=(); STEPS="kvconc";;          # control for graphs_cc
     eager_cap)    ERGO_GRAPHS=0; EXTRA=(); STEPS="kvcap";;
     fp8_cap)      ERGO_GRAPHS=0; EXTRA=(--kv-cache-dtype fp8); STEPS="kvcap";;
+    toolcall)     ERGO_GRAPHS=0; EXTRA=(); STEPS="toolcall";;     # raw tool-call outputs and their parse (#20)
     installed)    ERGO_GRAPHS=0; EXTRA=(); STEPS="probe"   # pip-installed plugin, no PYTHONPATH
                   export ERGO_PYTHON=${ERGO_VENV:-$HOME/.venvs/ergo-plugin}/bin/python;;
     graphs_fp8kv) ERGO_GRAPHS=1; EXTRA=(--kv-cache-dtype fp8); STEPS="probe kv";;

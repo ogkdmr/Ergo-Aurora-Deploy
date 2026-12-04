@@ -312,6 +312,36 @@ per endpoint, ≈90 per node, **≈4.3× the long-context density of a 1-node en
 All probes pass, and it was ready 100 s after staging. For long-horizon agents, prefer 2-node endpoints.
 Prefill runs at about 3.3K tokens/s, so re-prefilling an evicted 60K context costs about 18 s.
 
+**Tool-call probe (#20).** `scripts/toolcall_probe.py` measures how often Ergo's control tokens come out malformed
+in agent turns, and what the `ergo` parsers make of them:
+
+```bash
+# on a node, against a server (frameworks python: source scripts/env.sh): raw outputs, control tokens kept
+python3 scripts/toolcall_probe.py run http://localhost:8000 --n 500 --parallel 64 --time-budget 720 --out raw.jsonl
+# anywhere with the frameworks module: classify, replay through the parsers as the server does, report
+PYTHONPATH=plugin python scripts/toolcall_probe.py classify raw.jsonl --json report.json
+```
+
+- **Request set.** `run` samples `scripts/data/toolcall_requests.jsonl`, with each harness's turn 1 (a call is
+  expected) and the turn after one tool result. The harnesses are OpenClaude (chat completions), Codex (Responses)
+  and Claude Code (Messages). The requests are the ones the CLIs sent through `exaforge swarm run` to a recording
+  mock, converted with vLLM's own Responses and Messages code, and they render to the very prompts of the failed
+  swarm tasks (3170 tokens for toy-027, 3310 for toy-005).
+- **Sampling.** None of the harnesses sends temperature or top_p, so the server applies `generation_config.json`:
+  1.0 and 0.99. `run` samples at those by default.
+- **Output.** `classify` puts each output in a class from its token ids (a call, `<ctrl3>` before `<ctrl2>`, no
+  `<ctrl2>`, no `<ctrl3>` or `<ctrl4>`, bad JSON, several calls, plain content, truncated, other). It replays
+  each output through the `DelegatingParser` that `--reasoning-parser ergo --tool-call-parser ergo` builds:
+  streamed one token per delta, in merged deltas, and non-streaming. It then reports, per class and per request,
+  what an agent received.
+- **Node run:** `qsub -A <project> -v VARIANTS=toolcall,TESTS=0,AGENTS=0 scripts/pbs_serve_probe.sh` should take
+  about 25 min: a 9–10 min cold start, at most 12 min of capture (up to 500 outputs per request), classification
+  and the stop. The results go to `toolcall_classes.txt` and `toolcall_report.json`.
+- **Status:** Pending the node run. On CPU, the replay turns toy-027's 31-token output,
+  `<ctrl3>{"name":"Bash","arguments":<ctrl2>{...}}<ctrl4>`, into exactly the answer OpenClaude got. The strict
+  xfails in `tests/chat/test_toolcall_classify.py` describe parser bugs the probe found; the parser is unchanged
+  until the node data decides the fix.
+
 **Validate a deployment unattended:**
 `qsub -A <project> -v VARIANTS="eager fp8kv",TESTS=1,AGENTS=1,ERGO_MAX_MODEL_LEN=131072 scripts/pbs_serve_probe.sh`
 runs pytest on GPU, then for each server variant the API probe, ExaForge's smoke test, the headless agents (first
