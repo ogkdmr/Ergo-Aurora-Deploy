@@ -16,8 +16,9 @@
 # SWARM=1 runs ExaForge's toy swarm from this node with every endpoint as a BASE_URL, once per
 # harness in SWARM_HARNESSES (default openclaude; also claude_code codex pi hermes):
 # SWARM_ITEMS tasks (default 4 per endpoint) at SWARM_K agents at once (default 2 per endpoint).
-# A harness passes when every task ends with an answer; wrong answers (the task's check failed
-# the model's reply) are counted but pass, unless SWARM_STRICT=1.
+# A harness passes when every task ends with an answer and every endpoint served one (given at
+# least as many tasks as endpoints); wrong answers (the task's check failed the model's reply)
+# are counted but pass, unless SWARM_STRICT=1.
 # For multi-node instances submit with -l select=<nodes>, e.g. the 2-node Ergo layout:
 #   qsub -l select=2 -v AEGIS_CONFIG=$HOME/wt/aegis-ergo/configs/ergo_2node.yaml,KVCAP=1 ...
 # and for many endpoints, e.g. ExaForge's 16-node config with a swarm over all of them:
@@ -142,12 +143,27 @@ for i in range(int(sys.argv[2])):
     # check (a model error); anything else (failed, timeout) is the harness or the endpoint.
     inv=$(grep -c '"status": "invalid"' $OUT/swarm_$h/quarantine.jsonl 2>/dev/null)
     inv=${inv:-0}
+    # Endpoints that served a task: the scheduler skips an endpoint that fails its preflight,
+    # and could favour some, so the run must show every endpoint at work.
+    used=$($PY -c '
+import json, sys
+want = {l.strip() for l in open(sys.argv[1]) if l.strip()}
+seen = set()
+for f in sys.argv[2:]:
+    try:
+        seen |= {json.loads(l).get("endpoint", "").split("//")[-1] for l in open(f) if l.strip()}
+    except FileNotFoundError:
+        pass
+print(len(seen & want))
+' $OUT/endpoints.txt $OUT/swarm_$h/results.jsonl $OUT/swarm_$h/quarantine.jsonl 2>/dev/null)
     strict=0; [[ ${SWARM_STRICT:-0} == 1 ]] && strict=1
     verdict=PASS   # every task answered, wrong answers aside (all correct with SWARM_STRICT=1)
-    if (( rc != 0 || ok + inv < NITEMS || (strict && ok < NITEMS) )); then
+    if (( rc != 0 || ok + inv < NITEMS || (strict && ok < NITEMS) )) ||
+       (( NITEMS >= NEP && ${used:-0} < NEP )); then
       verdict=FAIL; fails=$((fails + 1))   # 0 results fail too
     fi
-    echo "toy swarm $h $verdict exit=$rc ok=$ok/$NITEMS quarantined=$bad (wrong answers: $inv)" | tee -a $S
+    echo "toy swarm $h $verdict exit=$rc ok=$ok/$NITEMS quarantined=$bad (wrong answers: $inv)" \
+         "endpoints used: ${used:-?}/$NEP" | tee -a $S
   done
 fi
 
