@@ -1,5 +1,6 @@
 """scripts/toolcall_probe.py classify on synthetic raw outputs, one per class, in the real tokenizer's ids, replayed
-through the `ergo` parsers as vLLM 0.26 serves them (issue #20)."""
+through the `ergo` parsers as vLLM 0.26 serves them (issue #20). The strict xfails describe parser bugs these
+outputs show; they are left in the parser on purpose until node data decides the fix (README, docs/JOURNAL.md)."""
 import http.server
 import importlib.util
 import json
@@ -87,6 +88,45 @@ def test_the_toy_027_answer_comes_back_exactly(replayer, prompt):
     assert res["stream"] == {"reasoning": "<ctrl3>" + HEAD, "content": TOY_027_ANSWER, "calls": []}
     # The canonical tokenization puts `":{"` in one token: the split needs the model's own `":` `{"`.
     assert replayer.tok.encode(CALL) != ids_of(replayer.tok, HEAD, TOY_027_ANSWER)
+
+
+# ---- parser bugs, shown on synthetic outputs (strict: a fix must remove the marker) ----
+
+LEAKS = {  # output -> paths of the server whose result holds control-token text the output never wrote as text
+    "ctrl3_ctrl4_in_reasoning": (["Let me run it.", 3, CALL, 4, 100], ("stream", "full")),
+    "turn_ends_in_reasoning": (["The output is mraws.", 100], ("stream",)),
+    "stray_ctrl4_in_content": (["ok", 2, CALL, 4, 100], ("full", "responses_final")),
+    "stray_ctrl0_in_content": (["ok", 2, "a", 0, "b", 100], ("full", "responses_final")),
+}
+
+
+@pytest.mark.xfail(strict=True, reason="#20: the reasoning adapter runs with skip_tool_parsing, which keeps "
+                   "<ctrl3>/<ctrl4> and dropped tokens as text; ErgoParser alone drops them")
+@pytest.mark.parametrize("case, path", [(c, p) for c, (_, paths) in LEAKS.items() for p in paths])
+def test_no_control_token_text_reaches_a_field(replayer, prompt, case, path):
+    an, res, verdicts = classify(replayer, prompt, ids_of(replayer.tok, *LEAKS[case][0]))
+    assert "ctrl_text" not in verdicts["engine_stream"] + verdicts["engine_full"]   # the engine itself is clean
+    assert "ctrl_text" not in verdicts[path], res[path]
+
+
+@pytest.mark.xfail(strict=True, reason="#20: after <ctrl2> the DelegatingParser hands the tool adapter the "
+                   "reasoning pass's content text but all the delta's ids: a <ctrl1> the reasoning pass consumed has "
+                   "ids and no text, so its anchor is deferred and the rest of the stream is misplaced")
+@pytest.mark.parametrize("chunk", [4, 5])
+def test_coalesced_deltas_parse_like_single_tokens(replayer, prompt, chunk):
+    """A busy server merges deltas. Reasoning reopened in content right after <ctrl2> (the parser's own
+    `<ctrl1>` rule) must parse the same in a merged delta: today "more" moves to content with a literal <ctrl2>."""
+    out = ids_of(replayer.tok, "r", 2, "a", 1, "more", 2, "b", 100)
+    _, res, _ = classify(replayer, prompt, out, chunks=(1, chunk))
+    assert res["stream"] == {"reasoning": "rmore", "content": "ab", "calls": []}
+    assert res[f"stream/{chunk}"] == res["stream"]
+
+
+@pytest.mark.xfail(strict=True, reason="#20 (toy-027): a call opened in reasoning keeps its head in reasoning "
+                   "and streams its tail as content once <ctrl2> arrives; recovery is undecided")
+def test_a_call_split_by_ctrl2_does_not_become_the_answer(replayer, prompt):
+    _, _, verdicts = classify(replayer, prompt, ids_of(replayer.tok, 3, HEAD, 2, TOY_027_ANSWER, 4, 100))
+    assert "call_in_content" not in verdicts["stream"] + verdicts["full"]
 
 
 # ---- the whole probe: run against a stub server that answers with real ids, then classify ----
