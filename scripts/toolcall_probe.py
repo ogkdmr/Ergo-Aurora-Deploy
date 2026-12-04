@@ -10,7 +10,11 @@ usage: toolcall_probe.py run http://HOST:PORT --out raw.jsonl [--requests script
 server's /tokenize, which uses the same renderer as chat completions. It then samples N completions of those
 ids from /v1/completions with skip_special_tokens false and return_token_ids, so each output keeps its CONTROL
 tokens (<ctrl1>..<ctrl4>, <ctrl100>). Sampling defaults to the model card's temperature 1.0 and top_p 0.99,
-which is what the harnesses get: none of them sends its own (scripts/data/toolcall_requests.jsonl). Requests
+which is what the harnesses get: none of them sends its own (scripts/data/toolcall_requests.jsonl). Every
+sample is capped at --max-tokens (default 2048), on purpose, to bound the run: the agents themselves allow up
+to 32000 (OpenClaude, Claude Code) or set no limit (Codex). A sample the cap stops is classed `truncated`,
+never as one of the malformed classes, so the cap cannot inflate those rates; check that class's count before
+reading the others (job 9160006: 0 of 2,137 truncated). Raise --max-tokens if it is not small. Requests
 run --parallel at a time, interleaved, so a run cut short by --time-budget stays balanced. Everything goes to
 --out as JSONL, one line as soon as it is known: a meta line, one prompt line per request, one output (or
 error) line per sample, a done line. --ctrl-logprobs also stores, at the positions where a control token was
