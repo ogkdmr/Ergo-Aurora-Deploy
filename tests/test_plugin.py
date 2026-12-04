@@ -89,6 +89,23 @@ def test_version_warning_comes_before_any_vllm_api_import(plugin_log, monkeypatc
     assert "vLLM 0.27.0" in warning
 
 
+def test_register_maps_model_type_ergo_to_ergo_config(monkeypatch):
+    """vLLM parses config.json through transformers' AutoConfig and its own config registry.
+    Other tests register ErgoConfig themselves, so the mappings are removed first."""
+    pytest.importorskip("vllm", reason="needs vLLM (Aurora frameworks module)")
+    from transformers import AutoConfig
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+    from vllm.transformers_utils.config import _CONFIG_REGISTRY
+
+    from vllm_ergo_xpu.config import ErgoConfig
+
+    monkeypatch.delitem(CONFIG_MAPPING._extra_content, "ergo", raising=False)
+    monkeypatch.delitem(_CONFIG_REGISTRY, "ergo", raising=False)
+    vllm_ergo_xpu.register()
+    assert type(AutoConfig.for_model("ergo")) is ErgoConfig
+    assert _CONFIG_REGISTRY["ergo"] is ErgoConfig
+
+
 def test_register_is_idempotent():
     """vLLM calls register() in every process, and tests call it again: a second call changes nothing."""
     pytest.importorskip("vllm", reason="needs vLLM (Aurora frameworks module)")
