@@ -319,6 +319,40 @@ variant only), the load test and the KV probe. Results go to `logs/serve/<jobid>
 exits 1 if the tests failed, a server died or stopped answering during any step, or a probe (API, smoke, bench, KV)
 exited non-zero. The variant `installed` serves a pip-installed plugin from `ERGO_VENV`.
 
+### Validation: long context and numerics (#7, #17, #6)
+
+Two stdlib-only probes. Every request carries its own `cache_salt`, so none reads the prefix cache: a TTFT is a full
+prefill, and a rerun on the same server is a real rerun.
+
+- **`scripts/needle_probe.py <url>`** runs needle-in-a-haystack over prompt lengths (`--lengths 8k,32k,128k`,
+  k = 1000) × needle depths (`--depths 0.1,0.5,0.9`). A random 6-digit code, tied to a random name, hides in filler
+  that differs per request, and the question at the end asks for it. Requests are streamed chat completions with
+  thinking off, one at a time; the answer is read from `content`. Prompts are sized with the server's `/tokenize`.
+  Lengths beyond its `max_model_len` (from `/v1/models`) are skipped with a note. Each row records target and actual
+  tokens (`usage`), pass/fail with the answer, TTFT and total time. It exits 1 only on failed requests
+  (`--require-pass`: also on wrong answers).
+- **`scripts/quality_probe.py run <url> --out A.jsonl`** decodes the fixed set `scripts/data/quality_prompts.jsonl`
+  greedily (128 tokens, thinking off) and saves token ids, logprobs and the top-5 alternatives. The set has 24
+  prompts: code, math, prose, tool calls, and four of 2.5K–7.8K tokens.
+  **`compare A.jsonl B.jsonl [--noise A2.jsonl]`** gives the first divergence and the agreement before it, the
+  exact-match rate, mean/p99/max |Δlogprob| on the shared prefix, each flip's swing, and a verdict (`CONSISTENT` or
+  `DRIFT`). Greedy decoding here is not reproducible run to run, so `--noise` (A's configuration, run again) makes
+  the limits relative to that noise floor.
+
+**On a node:** `qsub -A <project> -v VARIANTS=quality,AGENTS=0 scripts/pbs_serve_probe.sh` (35–45 min). It serves
+BF16 KV, then FP8 KV, both at 131072 tokens. On each server it runs:
+- TTFT rows at `bench.py`'s prefill lengths, 2K/8K/16K (`PREFILL_LENS`). `bench.py` loads the model in-process, so
+  it can't run next to a server.
+- The quality run. BF16 runs it twice, to measure the noise floor.
+- The needle grid (`NEEDLE_LENGTHS`, `NEEDLE_DEPTHS`).
+
+FP8 is then compared with BF16. The `quality_torch` variant compares the torch path (`ERGO_TRITON=0`) with
+`QUALITY_BASE`, a `quality.jsonl` from an earlier job. Wrong needles and `DRIFT` verdicts go to `summary.txt` without
+failing the job; failed requests fail it.
+
+**Pending:** the first node run. Until it calibrates them, the verdict's limits are provisional: mean |Δlogprob| ≤
+0.05 nats, and every flip a near-tie (swing ≤ 0.5 nats).
+
 ## Gotchas
 
 - The `vllm_env` conda env under `FRAME-IDP/.../miniforge3/envs` is empty. Use `module load frameworks` (2026.1.0: vLLM
