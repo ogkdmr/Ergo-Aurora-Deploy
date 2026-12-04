@@ -5,7 +5,7 @@
 usage: agent_bench.py URL[,URL...] [--endpoints-file FILE] [--model ergo] [--levels 8,16,32,64] [--turns 24]
                       [--prefix-tokens 4000] [--tool-tokens 2000] [--tool-spread 0.5] [--gap 2-10]
                       [--max-tokens 256] [--reasoning-tokens 1024] [--no-thinking] [--history-reasoning keep|drop]
-                      [--budget 540] [--warmup 60] [--drain 120] [--once] [--shared-system] [--max-context N]
+                      [--budget 540] [--warmup 60] [--grace 120] [--once] [--shared-system] [--max-context N]
                       [--seed N] [--out agent.jsonl]
 
 The workload. Each level runs S sessions at once (S from --levels, one level after another). A session is a coding
@@ -23,30 +23,34 @@ agent's conversation, sent as the harnesses send it: streamed /v1/chat/completio
 - A session ends after --turns turns, or before a turn whose prompt and max_tokens would pass --max-context (default:
   the server's max_model_len). Its slot then starts a new session (with --once, it stops), so a level keeps S
   sessions running, as a swarm does. Given several endpoints, slot i always uses endpoint i mod n (sticky routing).
-- Thinking is on, as agents run, with max_tokens = --max-tokens + --reasoning-tokens so reasoning cannot starve the
-  reply; --no-thinking sends enable_thinking false and max_tokens = --max-tokens. Sampling is Ergo's
-  generation_config (temperature 1.0, top_p 0.99), sent explicitly.
+- Thinking is on, as agents run, with max_tokens = --max-tokens + --reasoning-tokens: room for the reply after the
+  reasoning (nothing reserves it, so a turn that spends it all on reasoning is counted as starved). --no-thinking
+  sends enable_thinking false and max_tokens = --max-tokens. Sampling is Ergo's generation_config (temperature 1.0,
+  top_p 0.99), sent explicitly.
 
-A level's timeline (--budget s in all): sessions start staggered over the first half of --warmup, and turns that
-start during the warmup are recorded but left out of the statistics. No turn starts in the last --drain s, so the
-turns in flight can finish; at the budget, any still running are cut (the connection is closed, so vLLM aborts the
-request) and recorded as cut. Before each level the server must go idle (running + waiting = 0, for at most
---settle s). A first request to each endpoint absorbs the Triton JIT compiles (--no-jit-warmup skips it).
+A level's timeline (--budget s in all). Sessions start staggered over the first half of --warmup; turns that start
+in the warmup are recorded but not measured. The turns that start after it are measured, except in the last --grace
+s: there turns still start, so the load stays steady while the measured turns finish, but they are not measured.
+At the budget every request in flight is cut (its connection is closed, so vLLM aborts it). A measured turn cut that
+way is censored: its TTFT and its decode speed so far still count, its length does not. Before each level the
+server must go idle (running + waiting = 0, for at most --settle s). A first request to each endpoint absorbs the
+Triton JIT compiles (--no-jit-warmup skips it).
 
 Per turn (JSONL rows of kind "turn"): TTFT (the first streamed chunk that carries generated text), decode tok/s
 ((completion_tokens - k) / (last chunk - TTFT), where k is the tokens in that first chunk by the continuous usage
 stats, else 1), prompt and cached tokens (usage; cached needs the server's --enable-prompt-tokens-details), the
 completion split into reasoning and reply tokens (continuous usage stats), tool calls, finish reason, the server's
 queue and prefill times when it sends them (--enable-per-request-metrics), and errors.
-Per level (kind "level", and a table): turns measured, errors and cuts; aggregate tok/s, the tokens generated in the
-measured window (from the warmup to the drain) per second; TTFT and decode percentiles, also by turn and by context
-length; reasoning vs reply tokens; and from /metrics, polled every --metrics-interval s (kind "metrics"): KV-cache
-usage and running and waiting requests (mean and peak), preemptions, and the prefix-cache hit rate,
-prompt_tokens_cached_total over prompt_tokens_total in the window (counted once per request; the prefix_cache_hits
-and queries counters count a request again at every step it waits for KV space, so their ratio, kept as
-lookup_hit_rate, is skewed exactly under pressure). vLLM's KV usage counts only the blocks of running requests: an
-idle session's cached prefix is free to evict, so the hit rate, not the usage, shows when idle sessions start losing
-their prefixes.
+Per level (kind "level", and a table): measured turns, censored ones and errors; aggregate tok/s, the tokens
+generated from the end of the warmup to the budget per second (and the server's own count); TTFT and decode
+percentiles, also by turn and by context length; reasoning vs reply tokens; "lost", the turns whose cached tokens
+fell below half the session's previous prompt (its KV was evicted while it idled); and from /metrics, polled every
+--metrics-interval s (kind "metrics"): KV-cache usage and running and waiting requests (mean and peak), preemptions,
+and the prefix-cache hit rate, prompt_tokens_cached_total over prompt_tokens_total (counted once per request; the
+prefix_cache_hits/queries counters count a request again at every step it waits for KV space, so their ratio, kept
+as lookup_hit_rate, is skewed exactly under pressure). vLLM's KV usage counts only the blocks of running requests: an
+idle session's cached prefix is free to evict, so the hit rate and "lost", not the usage, show when idle sessions
+start losing their prefixes.
 
 Exits 1, after every row is written, if any request failed, an endpoint did not answer /v1/models, the prefix does
 not fit --max-context, or a level measured no turn; 2 on usage errors. Stdlib only. Connections go straight to the
@@ -457,7 +461,11 @@ class HTTPError(Exception):
 
 
 class Cut(Exception):
-    """The level's budget ran out while the request was in flight."""
+    """The level's budget ran out while the request was in flight; `reply` holds what had streamed (or None)."""
+
+    def __init__(self, reply=None):
+        super().__init__("cut at the level's budget")
+        self.reply = reply
 
 
 class Endpoint:
@@ -492,7 +500,7 @@ class Endpoint:
 
     def chat(self, body, level=None):
         """Stream one chat completion and return its Reply. A `level` can cut the request at its budget."""
-        t0 = now()
+        t0, reply = now(), None
         conn, sock = http.client.HTTPConnection(self.host, self.port, timeout=min(30.0, self.timeout)), None
         try:
             conn.connect()   # bounded: until it is registered, a level cannot cut it
@@ -520,7 +528,7 @@ class Endpoint:
             return reply
         except Exception as e:
             if level is not None and level.cut.is_set() and not isinstance(e, HTTPError):
-                raise Cut() from e
+                raise Cut(reply) from e
             raise
         finally:
             if level is not None:
@@ -534,7 +542,7 @@ class Reply:
     def __init__(self, thinking):
         self.first_chunk = self.ttft = self.last = None
         self.reasoning, self.content, self.calls = [], [], {}
-        self.usage = self.server = self.finish = self.first_tokens = None
+        self.usage = self.server = self.finish = self.first_tokens = self.prompt_tokens = None
         self.continuous, self.counted, self.split = False, 0, {"reasoning": 0, "reply": 0}
         self.phase = "reasoning" if thinking else "reply"
 
@@ -569,6 +577,7 @@ class Reply:
             self.finish = ch.get("finish_reason") or self.finish
         if usage:
             self.usage = usage
+            self.prompt_tokens = usage.get("prompt_tokens", self.prompt_tokens)
         if ev.get("metrics"):   # --enable-per-request-metrics, on the final usage chunk
             self.server = ev["metrics"]
 
@@ -715,6 +724,8 @@ class Session:
     """One agent conversation: its messages grow turn by turn; its endpoint and cache_salt never change."""
 
     def __init__(self, a, level, slot, gen, ep, run_id):
+        """`level` is the level's key: its S, plus "#2", "#3"... when S repeats in --levels, so that a repeated
+        level gets sessions (and salts) of its own."""
         self.rng = random.Random(f"agent:{a.seed}:{level}:{slot}:{gen}")
         self.a, self.id, self.slot, self.ep = a, f"{level}.{slot}.{gen}", slot, ep
         self.ident = Identity(self.rng)
@@ -753,14 +764,24 @@ class Session:
                 max(1, n_tokens // len(calls)))})
 
 
+def decode_rate(n, k, ttft, last):
+    """Tokens after the first text chunk (which carried k) over the time after it; None when undefined."""
+    return round((n - k) / (last - ttft), 2) if n > k and last > ttft else None
+
+
 def run_turn(lv, s, turn):
     """One turn of session s: (its record, its tool calls). An ok reply goes into the history."""
     t_start = now() - lv.t0
-    rec = {"kind": "turn", "level": lv.n, "slot": s.slot, "session": s.id, "endpoint": lv.ep_index[s.ep],
-           "turn": turn, "t": round(t_start, 3), "warmup": t_start < lv.a.warmup}
+    rec = {"kind": "turn", "level": lv.n, "level_index": lv.index, "slot": s.slot, "session": s.id,
+           "endpoint": lv.ep_index[s.ep], "turn": turn, "t": round(t_start, 3), "phase": lv.phase(t_start)}
     try:
         r = s.ep.chat(s.body(), lv)
-    except Cut:
+    except Cut as c:   # censored: what it streamed before the cut still tells TTFT, decode speed and throughput
+        p = c.reply
+        if p is not None and p.ttft is not None and p.continuous:
+            k = p.first_tokens or 1
+            rec.update(ttft_s=round(p.ttft, 3), last_s=round(p.last, 3), completion_tokens=p.counted,
+                       decode_tok_s=decode_rate(p.counted, k, p.ttft, p.last), prompt_tokens=p.prompt_tokens)
         return {**rec, "status": "cut"}, []
     except Exception as e:  # report, keep the level going
         return {**rec, "status": "error", "error": f"{type(e).__name__}: {e}"[:400]}, []
@@ -768,11 +789,9 @@ def run_turn(lv, s, turn):
     n = u.get("completion_tokens") or 0
     ttft = r.ttft if r.ttft is not None else r.first_chunk   # no generated text at all: the first chunk (flagged)
     k = r.first_tokens if r.continuous and r.first_tokens else 1
-    dt = r.last - ttft
     rec.update(status="ok", ttft_s=round(ttft, 3), ttft_from_first_chunk=r.ttft is None,
                first_chunk_s=round(r.first_chunk, 3), last_s=round(r.last, 3), total_s=round(r.total, 3),
-               decode_tok_s=round((n - k) / dt, 2) if n > k and dt > 0 else None,
-               prompt_tokens=u["prompt_tokens"],
+               decode_tok_s=decode_rate(n, k, ttft, r.last), prompt_tokens=u["prompt_tokens"],
                cached_tokens=(u.get("prompt_tokens_details") or {}).get("cached_tokens"),
                completion_tokens=n, first_chunk_tokens=k if r.continuous else None,
                reasoning_tokens=r.split["reasoning"] if r.continuous else None,
@@ -818,17 +837,23 @@ class Level:
     """One level: S slots of back-to-back sessions, their records, and the means to stop new turns and to cut the
     requests in flight."""
 
-    def __init__(self, n, a, eps, max_context, run_id, sink):
-        self.n, self.a, self.eps, self.max_context, self.run_id, self.sink = n, a, eps, max_context, run_id, sink
+    def __init__(self, n, index, key, a, eps, max_context, run_id, sink):
+        self.n, self.index, self.key, self.a, self.eps = n, index, key, a, eps
+        self.max_context, self.run_id, self.sink = max_context, run_id, sink
         self.ep_index = {ep: i for i, ep in enumerate(eps)}
         self.lock, self.active, self.records, self.errors = threading.Lock(), set(), [], 0
         self.stop, self.cut = threading.Event(), threading.Event()
-        self.aborted, self.t0, self.wall = False, now(), 0.0
-        self.stop_at = self.t0 + a.budget - a.drain   # no turn starts after this
+        self.aborted, self.closed, self.t0, self.wall = False, False, now(), 0.0
+        self.end_at = self.t0 + a.budget
+
+    def phase(self, t):
+        """warmup, measured or grace, for a turn that starts t s into the level."""
+        a = self.a
+        return "warmup" if t < a.warmup else "measured" if t < a.budget - a.grace else "grace"
 
     def accepting(self):
-        """Whether a turn may start: not past the drain's start, and not stopped."""
-        return now() < self.stop_at and not self.stop.is_set()
+        """Whether a turn may start: before the budget, and not stopped."""
+        return now() < self.end_at and not self.stop.is_set()
 
     def register(self, sock):
         with self.lock:
@@ -853,9 +878,11 @@ class Level:
 
     def record(self, rec):
         with self.lock:
-            self.records.append(rec)
-            self.errors += rec["status"] == "error"
-        self.sink(rec)
+            late = self.closed   # a thread that outlived its level (stuck connecting): kept apart from the stats
+            if not late:
+                self.records.append(rec)
+                self.errors += rec["status"] == "error"
+        self.sink({**rec, "late": True} if late else rec)
 
     def slot(self, i):
         a = self.a
@@ -863,7 +890,15 @@ class Level:
             return
         gen = 0
         while self.accepting():
-            end = run_session(self, Session(a, self.n, i, gen, self.eps[i % len(self.eps)], self.run_id))
+            s = Session(a, self.key, i, gen, self.eps[i % len(self.eps)], self.run_id)
+            try:
+                end = run_session(self, s)
+            except Exception as e:   # a bug in this script fails the session, and shows, instead of shrinking S
+                self.record({"kind": "turn", "level": self.n, "level_index": self.index, "slot": i,
+                             "session": s.id, "endpoint": self.ep_index[s.ep], "turn": None,
+                             "t": round(now() - self.t0, 3), "phase": self.phase(now() - self.t0), "status": "error",
+                             "error": f"internal {type(e).__name__}: {e}"[:400], "session_end": "error"})
+                end = "error"
             gen += 1
             if a.once:
                 return
@@ -871,23 +906,19 @@ class Level:
                 self.stop.wait(random.uniform(*a.gap))
 
     def run(self):
-        a = self.a
         threads = [threading.Thread(target=self.slot, args=(i,), daemon=True) for i in range(self.n)]
         for t in threads:
             t.start()
         error_limit = max(10, self.n)   # a dead server: stop instead of failing every turn until the budget
-
-        def wait_until(t_end):
-            while now() < t_end and any(t.is_alive() for t in threads) and self.errors < error_limit:
-                time.sleep(0.05)
-        wait_until(self.stop_at)
+        while now() < self.end_at and any(t.is_alive() for t in threads) and self.errors < error_limit:
+            time.sleep(0.05)
         self.stop.set()
         self.aborted = self.errors >= error_limit
-        if not self.aborted:
-            wait_until(self.t0 + a.budget)
         self.cut_all()
         for t in threads:
             t.join(timeout=15)
+        with self.lock:
+            self.closed = True
         self.wall = now() - self.t0
 
 
@@ -925,10 +956,10 @@ def dist(xs, qs=(0.5, 0.9, 0.99)):
 
 def window_tokens(recs, a, b):
     """Completion tokens generated in [a, b] (level time), each turn's spread evenly from its first chunk with text to
-    its last chunk."""
+    its last chunk. A cut turn counts the tokens it had streamed when cut (known from the continuous usage stats)."""
     total = 0.0
     for r in recs:
-        if r["status"] != "ok":
+        if r["status"] not in ("ok", "cut") or "completion_tokens" not in r:
             continue
         first, last, n = r["t"] + r["ttft_s"], r["t"] + r["last_s"], r["completion_tokens"]
         if last > first:
@@ -962,45 +993,55 @@ def mean_of(recs, k):
     return statistics.fmean(xs) if xs else None
 
 
-def summarize(lv, pollers):
-    """The level's row: its turns (measured: ok and started after the warmup), latency, tokens and metrics."""
+def summarize(lv, pollers, t_run):
+    """The level's row. Its measured turns are those that started after the warmup and before the grace: their
+    latency counts whether they finished (ok) or were cut at the budget (censored, if their first token had come);
+    their lengths and cache hits count only when they finished. Throughput and /metrics cover the steady load, from
+    the end of the warmup to the budget."""
     a, recs = lv.a, lv.records
-    w0, w1 = a.warmup, min(a.budget - a.drain, lv.wall)
-    measured = [r for r in recs if r["status"] == "ok" and not r["warmup"]]
+    w0, w1 = a.warmup, min(a.budget, lv.wall)
+    measured = [r for r in recs if r["phase"] == "measured" and r["status"] in ("ok", "cut")]
+    done = [r for r in measured if r["status"] == "ok"]
+    timed = [r for r in measured if "ttft_s" in r]   # the finished, and the censored after their first token
     mets = [window_metrics(p.samples, lv.t0 + w0, lv.t0 + w1) for p in pollers]
     m = combine(mets)
-    cached = [r for r in measured if r["cached_tokens"] is not None and r["turn"] > 1]
+    cached = [r for r in done if r["cached_tokens"] is not None and r["turn"] > 1]
     prev = {(r["session"], r["turn"]): r for r in recs if r["status"] == "ok"}
     # a session that idled with its KV evicted re-prefills: its cached tokens fall far below its previous prompt
     lost = [r for r in cached if (r["session"], r["turn"] - 1) in prev
             and r["cached_tokens"] < 0.5 * prev[(r["session"], r["turn"] - 1)]["prompt_tokens"]]
-    queue = [r["server"]["queue_time_ms"] / 1000 for r in measured
+    queue = [r["server"]["queue_time_ms"] / 1000 for r in done
              if (r.get("server") or {}).get("queue_time_ms") is not None]
-    return {"kind": "level", "level": lv.n, "endpoints": len(lv.eps), "wall_s": round(lv.wall, 1),
-            "settle_s": round(lv.settle, 1), "window_s": [w0, round(w1, 1)], "aborted": lv.aborted,
-            "turns_ok": len(measured), "turns_warmup": sum(r["status"] == "ok" and r["warmup"] for r in recs),
-            "errors": sum(r["status"] == "error" for r in recs), "cut": sum(r["status"] == "cut" for r in recs),
+    censored = [r for r in measured if r["status"] == "cut"]
+    return {"kind": "level", "level": lv.n, "level_index": lv.index, "key": lv.key, "endpoints": len(lv.eps),
+            "t0": round(lv.t0 - t_run, 3), "wall_s": round(lv.wall, 1), "settle_s": round(lv.settle, 1),
+            "window_s": [w0, round(w1, 1)], "measured_starts_s": [w0, a.budget - a.grace], "aborted": lv.aborted,
+            "turns_ok": len(done), "cut": len(censored),
+            "cut_before_first_token": sum("ttft_s" not in r for r in censored),
+            "errors": sum(r["status"] == "error" for r in recs),
+            "turns_warmup": sum(r["phase"] == "warmup" for r in recs),
+            "turns_grace": sum(r["phase"] == "grace" for r in recs),
             "sessions": len({r["session"] for r in recs}),
             "sessions_ended": {e: sum(r.get("session_end") == e for r in recs) for e in ("turns", "context")},
             "agg_tok_s": window_tokens(recs, w0, w1) / (w1 - w0) if w1 > w0 else None,
             "agg_tok_s_server": m["generated"] / (w1 - w0) if m["generated"] is not None and w1 > w0 else None,
-            "ttft": dist([r["ttft_s"] for r in measured]),
-            "decode": dist([r["decode_tok_s"] for r in measured], (0.1, 0.5, 0.9)),
-            "prompt": dist([r["prompt_tokens"] for r in measured], (0.5, 1.0)),
-            "completion_mean": mean_of(measured, "completion_tokens"),
-            "reasoning_mean": mean_of(measured, "reasoning_tokens"), "reply_mean": mean_of(measured, "reply_tokens"),
-            "tool_call_share": sum(r["tool_calls"] > 0 for r in measured) / len(measured) if measured else None,
-            "starved": sum(r["starved"] for r in measured),
-            "bad_tool_calls": sum(r["bad_tool_calls"] for r in measured),
+            "ttft": dist([r["ttft_s"] for r in timed]),
+            "decode": dist([r["decode_tok_s"] for r in timed], (0.1, 0.5, 0.9)),
+            "prompt": dist([r["prompt_tokens"] for r in timed], (0.5, 1.0)),
+            "completion_mean": mean_of(done, "completion_tokens"),
+            "reasoning_mean": mean_of(done, "reasoning_tokens"), "reply_mean": mean_of(done, "reply_tokens"),
+            "tool_call_share": sum(r["tool_calls"] > 0 for r in done) / len(done) if done else None,
+            "starved": sum(r["starved"] for r in done),
+            "bad_tool_calls": sum(r["bad_tool_calls"] for r in done),
             "turn_hit_rate": (sum(r["cached_tokens"] for r in cached) / sum(r["prompt_tokens"] for r in cached)
                               if cached else None),
             "prefix_lost": len(lost) if cached else None, "queue_s": dist(queue),
             "metrics": m, "metrics_per_endpoint": mets if len(mets) > 1 else None,
             "preemptions_level": combine([window_metrics(p.samples, lv.t0, lv.t0 + lv.wall) for p in pollers])[
                 "preemptions"],
-            "by_turn": group(measured, lambda r: r["turn"]),
-            "by_turn_bucket": group(measured, lambda r: bucket(r["turn"], TURN_BUCKETS)),
-            "by_context": group(measured, lambda r: bucket(r["prompt_tokens"], CTX_BUCKETS)),
+            "by_turn": group(timed, lambda r: r["turn"]),
+            "by_turn_bucket": group(timed, lambda r: bucket(r["turn"], TURN_BUCKETS)),
+            "by_context": group(timed, lambda r: bucket(r["prompt_tokens"], CTX_BUCKETS)),
             "errors_first": [r["error"] for r in recs if r["status"] == "error"][:5]}
 
 
@@ -1016,21 +1057,20 @@ def kilo(x):
     return "-" if x is None else f"{x / 1000:.1f}K"
 
 
-HEADER = ("sessions  turns  err  cut   tok/s  ttft p50    p90    p99  queue p90  dec p50   p10  ctx mean    max   hit%"
-          "  lost  kv%max  run avg/max  wait max  preempt  think/reply  tool%  starved")
+HEADER = ("sessions  turns  cut  err   tok/s    srv  ttft p50    p90    p99  queue p90  dec p50   p10  ctx mean    max"
+          "   hit%  lost  kv%max  run avg/max  wait max  preempt  think/reply  tool%  starved")
 
 
 def level_line(s):
     m, t, d = s["metrics"], s["ttft"], s["decode"]
     run = f"{fmt(m['running_mean'], '.1f')}/{fmt(m['running_peak'], '.0f')}"
     think = f"{fmt(s['reasoning_mean'], '.0f')}/{fmt(s['reply_mean'], '.0f')}"
-    return (f"{s['level']:>8} {s['turns_ok']:>6} {s['errors']:>4} {s['cut']:>4} {fmt(s['agg_tok_s'], '7.1f')} "
-            f"{fmt(t['p50'], '9.2f')} {fmt(t['p90'], '6.2f')} {fmt(t['p99'], '6.2f')} "
-            f"{fmt(s['queue_s']['p90'], '10.2f')} {fmt(d['p50'], '8.2f')} {fmt(d['p10'], '5.2f')} "
-            f"{kilo(s['prompt']['mean']):>9} {kilo(s['prompt']['p100']):>6} {fmt(m['hit_rate'], '6.1f', 100)} "
-            f"{fmt(s['prefix_lost'], '5.0f')} "
-            f"{fmt(m['kv_peak'], '7.1f', 100)} {run:>12} "
-            f"{fmt(m['waiting_peak'], '9.0f')} {fmt(s['preemptions_level'], '8.0f')} {think:>12} "
+    return (f"{s['level']:>8} {s['turns_ok']:>6} {s['cut']:>4} {s['errors']:>4} {fmt(s['agg_tok_s'], '7.1f')} "
+            f"{fmt(s['agg_tok_s_server'], '6.1f')} {fmt(t['p50'], '9.2f')} {fmt(t['p90'], '6.2f')} "
+            f"{fmt(t['p99'], '6.2f')} {fmt(s['queue_s']['p90'], '10.2f')} {fmt(d['p50'], '8.2f')} "
+            f"{fmt(d['p10'], '5.2f')} {kilo(s['prompt']['mean']):>9} {kilo(s['prompt']['p100']):>6} "
+            f"{fmt(m['hit_rate'], '6.1f', 100)} {fmt(s['prefix_lost'], '5.0f')} {fmt(m['kv_peak'], '7.1f', 100)} "
+            f"{run:>12} {fmt(m['waiting_peak'], '9.0f')} {fmt(s['preemptions_level'], '8.0f')} {think:>12} "
             f"{fmt(s['tool_call_share'], '6.0f', 100)} {s['starved']:>8}" + ("  ABORTED" if s["aborted"] else ""))
 
 
@@ -1083,9 +1123,10 @@ def main(argv=None):
                     help="send each reply's reasoning back in the history (as /v1/messages harnesses do), or not")
     ap.add_argument("--temperature", type=float, default=1.0)
     ap.add_argument("--top-p", type=float, default=0.99)
-    ap.add_argument("--budget", type=float, default=540, help="seconds per level, warmup and drain included")
+    ap.add_argument("--budget", type=float, default=540, help="seconds per level, warmup and grace included")
     ap.add_argument("--warmup", type=float, default=60, help="seconds at a level's start left out of the statistics")
-    ap.add_argument("--drain", type=float, default=120, help="seconds at a level's end in which no turn starts")
+    ap.add_argument("--grace", type=float, default=120,
+                    help="seconds at a level's end whose turns keep the load steady but are not measured")
     ap.add_argument("--once", action="store_true", help="each slot runs one session; a level can end early")
     ap.add_argument("--shared-system", action="store_true", help="one system prompt for all sessions (one harness)")
     ap.add_argument("--max-context", type=int, default=0,
@@ -1110,8 +1151,8 @@ def main(argv=None):
             raise ValueError("--tool-spread must lie in [0, 1)")
         if min(a.turns, a.max_tokens, a.tool_tokens, a.prefix_tokens) < 1 or a.reasoning_tokens < 0:
             raise ValueError("--turns, --max-tokens, --tool-tokens and --prefix-tokens must be positive")
-        if a.warmup < 0 or a.drain < 0 or a.warmup + a.drain >= a.budget:
-            raise ValueError("--warmup and --drain must be >= 0, and their sum less than --budget")
+        if a.warmup < 0 or a.grace < 0 or a.warmup + a.grace >= a.budget:
+            raise ValueError("--warmup and --grace must be >= 0, and their sum less than --budget")
     except (ValueError, OSError) as e:
         ap.error(str(e))
     a.seed = a.seed if a.seed is not None else random.SystemRandom().randrange(10**6)
@@ -1141,7 +1182,7 @@ def main(argv=None):
     print(f"# {len(eps)} endpoint(s) {' '.join(ep.url for ep in eps)}, max_model_len {lens}; levels {levels}, "
           f"{a.turns} turns per session, prefix ~{a.prefix_tokens} and tool output ~{a.tool_tokens} tokens per turn, "
           f"max_tokens {request_max_tokens(a)} (thinking {'on' if a.thinking else 'off'}), gaps {a.gap[0]:g}-"
-          f"{a.gap[1]:g} s; {a.budget:g} s per level (warmup {a.warmup:g}, drain {a.drain:g}); seed {a.seed}",
+          f"{a.gap[1]:g} s; {a.budget:g} s per level (warmup {a.warmup:g}, grace {a.grace:g}); seed {a.seed}",
           flush=True)
     if estimate > 1.1 * a.prefix_tokens:
         print(f"--prefix-tokens {a.prefix_tokens} is below the fixed part of the prefix (~{estimate:.0f} tokens: "
@@ -1156,25 +1197,28 @@ def main(argv=None):
     for p in pollers:
         p.start()
     if not a.no_jit_warmup:
-        for ep in eps:
+        for i, ep in enumerate(eps):
             body = {"model": a.model, "messages": [{"role": "user", "content": "Reply with the word ready."}],
                     "tools": TOOLS, "max_tokens": 8, "stream": True, "stream_options": {"include_usage": True},
                     "chat_template_kwargs": {"enable_thinking": False}, "cache_salt": f"{run_id}:jit"}
             t0 = now()
             try:
                 ep.chat(body)
+                sink({"kind": "jit", "endpoint": i, "t": round(t0 - t_run, 3), "s": round(now() - t0, 3)})
                 print(f"# JIT warmup on {ep.url}: {now() - t0:.1f} s", flush=True)
             except Exception as e:
                 errors += 1
+                sink({"kind": "jit", "endpoint": i, "t": round(t0 - t_run, 3), "error": f"{type(e).__name__}: {e}"})
                 print(f"# JIT warmup on {ep.url} FAILED: {type(e).__name__}: {e}", flush=True)
     print(HEADER, flush=True)
     summaries = []
-    for n in levels:
+    for i, n in enumerate(levels):
         waited = settle(eps, a.settle)
-        lv = Level(n, a, eps, max_context, run_id, sink)
+        repeat = levels[:i].count(n)   # a repeated S gets its own sessions and salts: "16#2" for the second 16
+        lv = Level(n, i, f"{n}#{repeat + 1}" if repeat else str(n), a, eps, max_context, run_id, sink)
         lv.settle = waited
         lv.run()
-        s = summarize(lv, pollers)
+        s = summarize(lv, pollers, t_run)
         sink(s)
         summaries.append(s)
         print(level_line(s), flush=True)

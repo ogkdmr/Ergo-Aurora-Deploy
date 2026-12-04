@@ -362,7 +362,7 @@ def test_job_fails_when_a_quality_comparison_has_nothing_to_compare(job, tmp_pat
 
 
 AGENT_QUICK = {"AGENT_LEVELS": "1 2", "AGENT_BUDGET": "3",   # spaces: qsub -v cannot pass commas
-               "AGENT_ARGS": "--warmup 0 --drain 1 --gap 0-0.05 --turns 2 --settle 1 --metrics-interval 0.2"}
+               "AGENT_ARGS": "--warmup 0 --grace 1 --gap 0-0.05 --turns 2 --settle 1 --metrics-interval 0.2"}
 
 
 def test_agent_bench_serves_bf16_then_fp8_kv_and_runs_the_sessions(job):
@@ -383,7 +383,7 @@ def test_agent_bench_serves_bf16_then_fp8_kv_and_runs_the_sessions(job):
         assert all(x["status"] == "ok" for x in rows if x["kind"] == "turn")
     s = r.summary
     assert s.count("agent_bench (sessions 1,2, 3 s per level, --warmup 0") == 2
-    assert s.count("sessions  turns  err") == 2 and s.count("sessions  context") == 2
+    assert s.count("sessions  turns  cut") == 2 and s.count("sessions  context") == 2
     assert s.count("agent_bench: 2/2 levels") == 2 and "JOB DONE" in s and "FAIL" not in s
 
 

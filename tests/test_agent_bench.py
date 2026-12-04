@@ -113,8 +113,9 @@ def test_percentiles_interpolate_between_order_statistics():
 def test_aggregate_tokens_count_only_the_part_of_a_turn_inside_the_window():
     recs = [{"status": "ok", "t": 0.0, "ttft_s": 1.0, "last_s": 5.0, "completion_tokens": 40},   # 1..5 s, 10/s
             {"status": "ok", "t": 3.0, "ttft_s": 0.0, "last_s": 0.0, "completion_tokens": 7},    # one chunk at 3 s
-            {"status": "cut", "t": 0.0}, {"status": "error", "t": 0.0}]
-    assert ab.window_tokens(recs, 2.0, 4.0) == pytest.approx(20 + 7)
+            {"status": "cut", "t": 1.0, "ttft_s": 1.0, "last_s": 3.0, "completion_tokens": 6},   # 2..4 s when cut
+            {"status": "cut", "t": 0.0}, {"status": "error", "t": 0.0}]                          # nothing streamed
+    assert ab.window_tokens(recs, 2.0, 4.0) == pytest.approx(20 + 7 + 6)
     assert ab.window_tokens(recs, 6.0, 9.0) == 0
 
 
@@ -367,15 +368,16 @@ def fake():
         s.server_close()
 
 
-QUICK = ["--tool-tokens", "300", "--gap", "0-0.02", "--warmup", "0", "--drain", "1", "--metrics-interval", "0.05",
-         "--settle", "2", "--no-jit-warmup", "--seed", "11"]
+QUICK = ["--tool-tokens", "300", "--gap", "0-0.02", "--warmup", "0", "--grace", "1", "--metrics-interval", "0.05",
+         "--settle", "2", "--seed", "11"]
 
 
-def bench(tmp_path, servers, *extra, timeout=120):
+def bench(tmp_path, servers, *extra, timeout=120, jit=False):
     """agent_bench.py against the fake server(s): (the process, the JSONL rows by kind)."""
     out = tmp_path / "agent.jsonl"
     urls = ",".join(f"127.0.0.1:{s.server_port}" for s in servers)
-    r = subprocess.run([sys.executable, str(SCRIPTS / "agent_bench.py"), urls, "--out", str(out), *QUICK, *extra],
+    args = [*QUICK, *([] if jit else ["--no-jit-warmup"]), *extra]
+    r = subprocess.run([sys.executable, str(SCRIPTS / "agent_bench.py"), urls, "--out", str(out), *args],
                        capture_output=True, text=True, timeout=timeout)
     rows = [json.loads(line) for line in out.read_text().splitlines()] if out.exists() else []
     kinds = {}
@@ -396,7 +398,7 @@ def test_each_turn_extends_the_last_by_the_reply_and_the_tool_results(fake, tmp_
     assert r.returncode == 0, r.stdout + r.stderr
     turns = rows["turn"]
     assert sorted((t["slot"], t["turn"]) for t in turns) == [(s, t) for s in (0, 1) for t in (1, 2, 3, 4)]
-    assert all(t["status"] == "ok" and not t["warmup"] for t in turns)
+    assert all(t["status"] == "ok" and t["phase"] == "measured" and t["level_index"] == 0 for t in turns)
     assert [t.get("session_end") for t in turns if t["turn"] == 4] == ["turns", "turns"]
     by_turn = {(t["session"], t["turn"]): t for t in turns}
     salts = {q["body"]["cache_salt"] for q in srv.requests}
@@ -508,18 +510,23 @@ def test_replies_cut_at_max_tokens_inside_reasoning_count_as_starved(fake, tmp_p
     assert rows["level"][0]["starved"] == 1
 
 
-def test_the_budget_cuts_turns_in_flight_and_no_turn_starts_in_the_drain(fake, tmp_path):
+def test_the_budget_cuts_turns_in_flight_and_their_latency_still_counts(fake, tmp_path):
     srv = fake(content=200, itl=0.05, tool=None)   # every reply takes ~10 s
     t0 = time.monotonic()
-    r, rows = bench(tmp_path, [srv], "--levels", "3", "--budget", "2.5", "--drain", "1")
+    r, rows = bench(tmp_path, [srv], "--levels", "3", "--budget", "2.5", "--grace", "1")
     took = time.monotonic() - t0
     assert r.returncode == 1, r.stdout + r.stderr   # nothing finished: no turn measured
     assert "NO TURN MEASURED at level(s) [3]" in r.stdout
     assert took < 10, took   # the level stopped at its budget, not when the replies would have ended
     turns = rows["turn"]
-    assert [t["status"] for t in turns] == ["cut"] * 3 and all(t["t"] < 1.5 for t in turns)
+    assert [t["status"] for t in turns] == ["cut"] * 3 and all(t["phase"] == "measured" for t in turns)
+    assert all(20 < t["completion_tokens"] < 60 for t in turns)   # ~50 streamed in the ~2.5 s before the cut
+    assert all(15 < t["decode_tok_s"] < 25 and t["prompt_tokens"] > 1000 for t in turns)   # 20 tok/s, so far
     level = rows["level"][0]
-    assert level["cut"] == 3 and level["turns_ok"] == 0 and level["wall_s"] < 4
+    assert level["cut"] == 3 and level["cut_before_first_token"] == 0 and level["turns_ok"] == 0
+    assert level["ttft"]["n"] == 3 and level["decode"]["n"] == 3   # censored turns still tell TTFT and speed
+    assert level["completion_mean"] is None and level["wall_s"] < 4   # but not their length
+    assert level["agg_tok_s"] > 30   # every token came from turns cut at the end
     for _ in range(50):   # the server sees the client go away (vLLM then aborts the request)
         if srv.closed_by_client == 3:
             break
@@ -527,18 +534,21 @@ def test_the_budget_cuts_turns_in_flight_and_no_turn_starts_in_the_drain(fake, t
     assert srv.closed_by_client == 3
 
 
-def test_warmup_turns_are_recorded_but_not_measured(fake, tmp_path):
+def test_turns_of_the_warmup_and_the_grace_keep_the_load_but_are_not_measured(fake, tmp_path):
     srv = fake(tool=None, content=3)
     r, rows = bench(tmp_path, [srv], "--levels", "2", "--turns", "100", "--budget", "4", "--warmup", "1.5",
                     "--gap", "0.2-0.3")
     assert r.returncode == 0, r.stdout + r.stderr
     turns, level = rows["turn"], rows["level"][0]
-    early = [t for t in turns if t["t"] < 1.5]
-    assert early and all(t["warmup"] for t in early) and not any(t["warmup"] for t in turns if t["t"] >= 1.5)
-    assert level["turns_warmup"] == sum(t["status"] == "ok" for t in early)
-    assert level["turns_ok"] == sum(t["status"] == "ok" for t in turns if not t["warmup"]) > 0
-    assert all(t["t"] < 4 - 1 + 0.01 for t in turns)   # nothing started in the drain
-    assert level["agg_tok_s"] > 0 and level["metrics"]["samples"] > 5
+    phase = {"warmup": [], "measured": [], "grace": []}
+    for t in turns:
+        phase[t["phase"]].append(t)
+    assert all(t["t"] < 1.5 for t in phase["warmup"]) and all(1.5 <= t["t"] < 3 for t in phase["measured"])
+    assert all(3 <= t["t"] < 4 for t in phase["grace"]) and all(phase.values())   # turns go on starting in the grace
+    assert (level["turns_warmup"], level["turns_grace"]) == (len(phase["warmup"]), len(phase["grace"]))
+    assert level["turns_ok"] == sum(t["status"] == "ok" for t in phase["measured"]) > 0
+    assert level["window_s"] == [1.5, 4] and level["measured_starts_s"] == [1.5, 3]
+    assert level["agg_tok_s"] > 0 and level["metrics"]["samples"] > 20
 
 
 def test_the_hit_rate_counts_each_request_once(fake, tmp_path):
@@ -551,6 +561,44 @@ def test_the_hit_rate_counts_each_request_once(fake, tmp_path):
     expected = sum(t["cached_tokens"] for t in turns) / sum(t["prompt_tokens"] for t in turns)
     assert 0.3 < expected < 1 and m["hit_rate"] == pytest.approx(expected)
     assert m["lookup_hit_rate"] == pytest.approx(expected / 2)
+
+
+def test_a_repeated_level_gets_sessions_and_salts_of_its_own(fake, tmp_path):
+    srv = fake()
+    r, rows = bench(tmp_path, [srv], "--levels", "1,1", "--turns", "2", "--once", "--budget", "30")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert [(x["level"], x["key"], x["level_index"]) for x in rows["level"]] == [(1, "1", 0), (1, "1#2", 1)]
+    first = [q for q in srv.requests if q["body"]["messages"][-1]["role"] == "user" and len(q["body"]["messages"]) == 2]
+    assert len(first) == 2 and first[0]["body"]["cache_salt"] != first[1]["body"]["cache_salt"]
+    assert first[0]["body"]["messages"] != first[1]["body"]["messages"]
+    assert [t["cached_tokens"] for t in rows["turn"] if t["turn"] == 1] == [0, 0]   # nothing from the first level
+    assert {t["session"] for t in rows["turn"]} == {"1.0.0", "1#2.0.0"}
+
+
+def test_levels_and_the_jit_warmup_are_on_the_run_clock(fake, tmp_path):
+    srv = fake()
+    r, rows = bench(tmp_path, [srv], "--levels", "1,2", "--turns", "1", "--once", "--budget", "30", jit=True)
+    assert r.returncode == 0, r.stdout + r.stderr
+    (jit,) = rows["jit"]
+    assert jit["endpoint"] == 0 and jit["s"] >= 0 and "error" not in jit
+    t0 = [x["t0"] for x in rows["level"]]
+    assert jit["t"] < t0[0] < t0[1]   # metrics rows' t is on the same clock
+    assert rows["metrics"][0]["t"] < t0[1] < rows["metrics"][-1]["t"]
+
+
+def test_an_internal_error_fails_its_session_and_shows(fake, tmp_path, monkeypatch, capsys):
+    """A bug in this script (here: the tool output) is an error row, not a slot that silently stops."""
+    def broken(*args, **kwargs):
+        raise RuntimeError("generator bug")
+    monkeypatch.setattr(ab, "tool_output", broken)
+    srv = fake()
+    out = tmp_path / "agent.jsonl"
+    code = ab.main([f"127.0.0.1:{srv.server_port}", "--out", str(out), *QUICK, "--no-jit-warmup", "--levels", "2",
+                    "--turns", "3", "--once", "--budget", "30"])
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    errors = [x for x in rows if x["kind"] == "turn" and x["status"] == "error"]
+    assert code == 1 and len(errors) == 2 and all("internal RuntimeError: generator bug" in x["error"] for x in errors)
+    assert "2 errors" in capsys.readouterr().out
 
 
 def test_a_failed_turn_is_recorded_the_rest_go_on_and_the_run_exits_1(fake, tmp_path):
@@ -599,7 +647,7 @@ def test_the_endpoint_and_prefix_must_be_usable(fake, tmp_path):
 
 @pytest.mark.parametrize("bad, message", [(["--levels", "0"], "levels must be positive"),
                                           (["--gap", "5-1"], "--gap must be MIN-MAX"),
-                                          (["--warmup", "300", "--drain", "300"], "less than --budget"),
+                                          (["--warmup", "300", "--grace", "300"], "less than --budget"),
                                           (["--tool-spread", "1"], "--tool-spread"),
                                           ([], "give at least one endpoint")])
 def test_bad_arguments_are_usage_errors(bad, message):
@@ -611,18 +659,20 @@ def test_bad_arguments_are_usage_errors(bad, message):
 
 def test_a_level_line_keeps_its_columns_without_metrics():
     """A server without /metrics (or a level with no turn) prints dashes as wide as the numbers they stand for."""
-    full = {"level": 64, "turns_ok": 250, "errors": 0, "cut": 3, "agg_tok_s": 301.5, "aborted": False,
+    full = {"level": 64, "turns_ok": 250, "errors": 0, "cut": 3, "agg_tok_s": 301.5, "agg_tok_s_server": 300.2,
+            "aborted": False,
             "ttft": {"p50": 1.2, "p90": 3.4, "p99": 9.9}, "decode": {"p50": 4.8, "p10": 3.9},
             "prompt": {"mean": 21000, "p100": 41000}, "reasoning_mean": 310, "reply_mean": 80,
             "tool_call_share": 0.9, "starved": 2, "preemptions_level": 0, "prefix_lost": 1,
             "queue_s": {"p90": 0.42},
             "metrics": {"hit_rate": 0.97, "kv_peak": 0.62, "running_mean": 57.1, "running_peak": 64,
                         "waiting_peak": 3}}
-    empty = {**full, "agg_tok_s": None, "ttft": dict.fromkeys(full["ttft"]), "decode": dict.fromkeys(full["decode"]),
+    empty = {**full, "agg_tok_s": None, "agg_tok_s_server": None, "ttft": dict.fromkeys(full["ttft"]),
+             "decode": dict.fromkeys(full["decode"]),
              "prompt": dict.fromkeys(full["prompt"]), "reasoning_mean": None, "reply_mean": None,
              "tool_call_share": None, "preemptions_level": None, "metrics": dict.fromkeys(full["metrics"]),
              "prefix_lost": None, "queue_s": {"p90": None}}
     a, b = ab.level_line(full), ab.level_line(empty)
-    assert len(a.split()) == len(b.split()) == 22 and len(a) == len(b)
-    assert a.split()[:5] == ["64", "250", "0", "3", "301.5"] and b.split()[4] == "-"
+    assert len(a.split()) == len(b.split()) == 23 and len(a) == len(b)
+    assert a.split()[:6] == ["64", "250", "3", "0", "301.5", "300.2"] and b.split()[4:6] == ["-", "-"]
     assert len(a) <= len(ab.HEADER) + 2
