@@ -82,6 +82,18 @@ def test_rejects_an_entry_points_file_symlinked_from_outside(tmp_path):
     assert any("entry_points.txt resolve outside it" in p for p in found)
 
 
+def test_rejects_a_submodule_symlinked_from_a_checkout(tmp_path):
+    """Copilot: only __init__.py was checked, while vLLM imports model.py and the others later."""
+    site, checkout = tmp_path / "env" / "site-packages", tmp_path / "repo" / "plugin"
+    init = plugin(site, record="vllm_ergo_xpu/__init__.py,,\nvllm_ergo_xpu/model.py,,\n")
+    plugin(checkout, record=None)
+    (checkout / "vllm_ergo_xpu" / "model.py").write_text("")
+    (site / "vllm_ergo_xpu" / "model.py").symlink_to(checkout / "vllm_ergo_xpu" / "model.py")
+    found = problems(init, entry_points(site), site)
+    assert found == [f"vllm-ergo-xpu 0.2.0 at {(site / 'vllm_ergo_xpu-0.2.0.dist-info').resolve()}: "
+                     f"vllm_ergo_xpu/model.py resolve outside {site.resolve()}"]
+
+
 def test_rejects_a_symlinked_package_inside_the_env(tmp_path):
     site, checkout = tmp_path / "env" / "site-packages", tmp_path / "repo" / "plugin"
     plugin(site)
@@ -90,7 +102,9 @@ def test_rejects_a_symlinked_package_inside_the_env(tmp_path):
     (site / "vllm_ergo_xpu").rmdir()
     (site / "vllm_ergo_xpu").symlink_to(checkout / "vllm_ergo_xpu")
     found = problems(site / "vllm_ergo_xpu" / "__init__.py", entry_points(site), site)
-    assert found == [f"vllm_ergo_xpu imports from {checkout.resolve() / 'vllm_ergo_xpu'}, outside {site.resolve()}"]
+    assert found == [f"vllm_ergo_xpu imports from {checkout.resolve() / 'vllm_ergo_xpu'}, outside {site.resolve()}",
+                     f"vllm-ergo-xpu 0.2.0 at {(site / 'vllm_ergo_xpu-0.2.0.dist-info').resolve()}: "
+                     f"vllm_ergo_xpu/__init__.py resolve outside {site.resolve()}"]
 
 
 def test_rejects_an_editable_install(tmp_path):

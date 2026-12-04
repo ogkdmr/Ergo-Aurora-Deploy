@@ -69,8 +69,14 @@ def provenance_problems(origin: str | None, eps: list, sites: set[Path]) -> list
         leaving = sorted(f.name for f in meta.iterdir() if f.resolve().parent != meta)
         if leaving:  # e.g. an entry_points.txt symlinked from elsewhere
             problems.append(f"{label}: {', '.join(leaving)} resolve outside it")
-        if INIT not in {str(f) for f in ep.dist.files or ()} or Path(ep.dist.locate_file(INIT)).resolve() != init:
+        listed = [str(f) for f in ep.dist.files or ()]
+        if INIT not in listed or Path(ep.dist.locate_file(INIT)).resolve() != init:
             problems.append(f"{label} provides the entry point, but its RECORD does not list {init}")
+        # Every module it installed, since vLLM imports model.py, parser.py etc. only later.
+        leaving = sorted(f for f in listed if f.startswith("vllm_ergo_xpu/")
+                         and not any(Path(ep.dist.locate_file(f)).resolve().is_relative_to(s) for s in sites))
+        if leaving:
+            problems.append(f"{label}: {', '.join(leaving)} resolve outside {inside}")
     return problems
 
 
