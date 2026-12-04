@@ -1,4 +1,5 @@
-"""scripts/toolcall_probe.py without vLLM: `run` against a stub server, and the committed request set. Stdlib only."""
+"""scripts/toolcall_probe.py without vLLM: `run` against a stub server, the structural classifier on token ids
+(the real control ids, a toy vocabulary for text), the judge, and the committed request set. Stdlib only."""
 import http.server
 import importlib.util
 import json
@@ -20,13 +21,113 @@ PIECES = ["Let me run it.", '{"name":"Bash","arguments":', '{"command":"ls"}}', 
           '{"name":"Bash","arguments":{"command":"ls"}}', "done", "more", "thinking", '{"name":"Bash"']
 VOCAB = {1000 + i: p for i, p in enumerate(PIECES)}
 ID = {p: i for i, p in VOCAB.items()}
+PROMPT = [ID["ok"], C["<ctrl0>"], C["<ctrl1>"]]  # the generation header leaves reasoning open
+
+
+def ids(*parts):
+    """Token ids of pieces and `<ctrlN>` names."""
+    return [C[p] if p in C else ID[p] for p in parts]
 
 
 def decode(token_ids):
     return "".join(VOCAB[t] for t in token_ids)
 
 
+def analyze(*parts, finish="stop", prompt=PROMPT):
+    return tp.analyze(prompt, ids(*parts), finish, C, decode, special=[0, 2, 3, 12])
+
+
 CALL = '{"name":"Bash","arguments":{"command":"ls"}}'
+CASES = {  # class -> an output of it
+    "ctrl3_in_reasoning": ("<ctrl3>", '{"name":"Bash","arguments":', "<ctrl2>", '{"command":"ls"}}', "<ctrl4>",
+                           "<ctrl100>"),
+    "truncated": ("Let me run it.", "thinking"),
+    "no_ctrl2": ("Let me run it.", "done", "<ctrl100>"),
+    "call_no_ctrl3": ("ok", "<ctrl2>", CALL, "<ctrl4>", "<ctrl100>"),
+    "call_no_ctrl4": ("ok", "<ctrl2>", "<ctrl3>", CALL, "<ctrl100>"),
+    "bad_json": ("ok", "<ctrl2>", "<ctrl3>", '{"name":"Bash","arguments":', "<ctrl4>", "<ctrl100>"),
+    "multiple_calls": ("ok", "<ctrl2>", "<ctrl3>", CALL, "<ctrl4>", "<ctrl3>", CALL, "<ctrl4>", "<ctrl100>"),
+    "call": ("Let me run it.", "<ctrl2>", "<ctrl3>", CALL, "<ctrl4>", "<ctrl100>"),
+    "content": ("ok", "<ctrl2>", "done", "<ctrl100>"),
+    "other": ("ok", "<ctrl2>", "done", "<ctrl0>", "<ctrl100>"),
+}
+
+
+@pytest.mark.parametrize("cls", tp.CLASSES)
+def test_every_class_has_an_example_that_lands_in_it(cls):
+    parts = CASES[cls]
+    an = analyze(*parts, finish="length" if cls == "truncated" else "stop")
+    assert an["class"] == cls, an
+
+
+def test_the_toy_027_shape():
+    """Job 9159761, toy-027: the call opened in reasoning and <ctrl2> came inside its body."""
+    an = analyze(*CASES["ctrl3_in_reasoning"])
+    assert an["skeleton"] == "<3>~<2>~<4><100>"
+    assert an["flags"] == {"ctrl2_inside_call": 1}
+    (call,) = an["calls"]
+    assert call["opened_in"] == "reasoning" and call["inside"] == ["<ctrl2>"] and call["closed"]
+    assert call["valid"] and (call["name"], call["arguments"]) == ("Bash", {"command": "ls"})  # the model meant it
+    assert an["reasoning"] == an["content"] == ""
+
+
+@pytest.mark.parametrize("parts, flag", [
+    (("Let me run it.", "<ctrl3>", CALL, "<ctrl4>", "<ctrl2>", "done", "<ctrl100>"), "ctrl2_after_call"),
+    (("Let me run it.", "<ctrl3>", CALL, "<ctrl4>", "<ctrl100>"), "ctrl2_never"),
+])
+def test_where_ctrl2_fell_after_a_call_opened_in_reasoning(parts, flag):
+    an = analyze(*parts)
+    assert an["class"] == "ctrl3_in_reasoning" and an["flags"] == {flag: 1}
+
+
+def test_thinking_off_starts_in_content():
+    an = analyze("done", "<ctrl100>", prompt=PROMPT + [C["<ctrl2>"]])
+    assert (an["start"], an["class"], an["content"]) == ("content", "content", "done")
+
+
+def test_reopened_reasoning_and_truncation_inside_a_call():
+    an = analyze("ok", "<ctrl2>", "done", "<ctrl1>", "more", "<ctrl2>", "ok", "<ctrl100>")
+    assert an["class"] == "content" and an["flags"] == {"reopened_reasoning": 1}
+    assert (an["reasoning"], an["content"]) == ("okmore", "doneok")
+    an = analyze("ok", "<ctrl2>", "<ctrl3>", '{"name":"Bash","arguments":', finish="length")
+    assert an["class"] == "truncated" and an["flags"] == {"truncated_in_call": 1}
+
+
+def test_stray_tokens_make_other():
+    for parts, flag in [(("ok", "<ctrl2>", "done", "<ctrl2>", "ok", "<ctrl100>"), "extra_ctrl2"),
+                        (("ok", "<ctrl1>", "<ctrl2>", "done", "<ctrl100>"), "stray_ctrl1")]:
+        an = analyze(*parts)
+        assert an["class"] == "other" and an["flags"] == {flag: 1}, an
+    an = tp.analyze(PROMPT, [ID["ok"], C["<ctrl2>"], 12, ID["done"], C["<ctrl100>"]], "stop", C, decode, [12])
+    assert an["class"] == "other" and an["flags"] == {"stray_special": 1} and an["skeleton"] == "~<2><sp12>~<100>"
+
+
+def result(reasoning="", content="", calls=()):
+    return {"reasoning": reasoning, "content": content, "calls": [{"name": n, "arguments": a} for n, a in calls]}
+
+
+def test_judge_names_what_the_parser_lost():
+    toy = analyze(*CASES["ctrl3_in_reasoning"])
+    # what the server streamed for toy-027 (see tests/chat/test_toolcall_classify.py)
+    seen = result('<ctrl3>{"name":"Bash","arguments":', '{"command":"ls"}}')
+    assert tp.judge(toy, seen) == ["call_lost", "call_in_content", "call_in_reasoning", "ctrl_text"]
+    assert tp.judge(toy, result(calls=[("Bash", '{"command": "ls"}')])) == []    # recovered as a call
+    assert tp.judge(analyze(*CASES["no_ctrl2"]), result("Let me run it.done<ctrl100>")) == ["no_answer", "ctrl_text"]
+    bare = analyze(*CASES["call_no_ctrl3"])
+    assert tp.judge(bare, result("ok", CALL)) == ["call_lost", "call_in_content"]
+    assert tp.judge(analyze(*CASES["bad_json"]), result("ok", calls=[("Bash", "")])) == ["call_garbled"]
+    other = analyze(*CASES["other"])
+    assert tp.judge(other, result("ok", "done<ctrl0>")) == ["ctrl_text"]          # text kept, a token leaked
+    assert tp.judge(other, result("ok", "")) == ["no_answer", "content_lost"]
+    assert tp.judge(analyze(*CASES["call"]), result("Let me run it.", calls=[("Bash", '{"command":"ls"}')])) == []
+
+
+def test_text_the_model_wrote_is_not_a_control_token_leak():
+    """The model may write "<ctrl3>" as text (plain text tokens): that is content, not a leak."""
+    vocab = {**VOCAB, 2000: "see <ctrl3> here"}
+    an = tp.analyze(PROMPT, [ID["ok"], C["<ctrl2>"], 2000, C["<ctrl100>"]], "stop", C,
+                    lambda t: "".join(vocab[i] for i in t))
+    assert an["class"] == "content" and tp.judge(an, result("ok", "see <ctrl3> here")) == []
 
 
 def test_compact_logprobs_keeps_positions_where_control_tokens_count():

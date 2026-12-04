@@ -17,5 +17,6 @@ def test_chat_tests_skip_without_vllm_when_selected_directly():
                        cwd=REPO, capture_output=True, text=True, timeout=300)
     # Every module skips at import, so pytest collects no test items and exits 5; `pytest tests` exits 0.
     assert r.returncode == pytest.ExitCode.NO_TESTS_COLLECTED, r.stdout + r.stderr
-    assert "4 skipped" in r.stdout and "needs vLLM" in r.stdout
+    modules = len(list((REPO / "tests" / "chat").glob("test_*.py")))   # one module-level skip each
+    assert f"{modules} skipped" in r.stdout and "needs vLLM" in r.stdout
     assert "Traceback" not in r.stdout + r.stderr
