@@ -122,7 +122,7 @@ def plugin_provenance() -> dict:
     dist = next((d for d in importlib.metadata.distributions(name="vllm-ergo-xpu")
                  if INIT in {str(f) for f in d.files or ()} and Path(d.locate_file(INIT)).resolve() == init), None)
     pip = direct_url(dist) if dist else {}
-    return {"version": vllm_ergo_xpu.__version__, "path": str(init.parent),
+    return {"version": getattr(vllm_ergo_xpu, "__version__", None), "path": str(init.parent),
             "distribution": str(Path(dist.locate_file("")).resolve()) if dist else None,
             "revision": git_revision(init.parent.parent) or pip.get("vcs_info", {}).get("commit_id"),
             "source": pip.get("url")}

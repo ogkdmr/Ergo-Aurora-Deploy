@@ -160,6 +160,13 @@ def test_provenance_names_the_code_this_python_imports():
         assert info["distribution"] == str(init.parent.parent)
 
 
+def test_provenance_of_a_plugin_from_before_version_numbers(monkeypatch):
+    import vllm_ergo_xpu
+
+    monkeypatch.delattr(vllm_ergo_xpu, "__version__")
+    assert check_plugin.plugin_provenance()["version"] is None
+
+
 def test_provenance_reads_the_commit_pip_recorded_for_a_git_install(tmp_path):
     plugin(tmp_path)
     info = tmp_path / "vllm_ergo_xpu-0.2.0.dist-info"

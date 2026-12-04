@@ -74,7 +74,8 @@ def main():
               gpu_memory_utilization=0.95, **kw)
     res = {"tag": a.tag, "git": git_sha(), "host": platform.node(), "tp": a.tp, "pp": a.pp,
            "graph_sizes": a.graph_sizes,
-           "versions": {"vllm_ergo_xpu": vllm_ergo_xpu.__version__, "vllm": vllm.__version__},
+           "versions": {"vllm_ergo_xpu": getattr(vllm_ergo_xpu, "__version__", None),  # None: before 0.2.0
+                        "vllm": vllm.__version__},
            "plugin": plugin_provenance(),  # path, distribution, revision, source of the plugin code
            "env": {k: v for k, v in os.environ.items()
                    if k.startswith(("ERGO_", "VLLM_XPU_"))},

@@ -1,0 +1,53 @@
+"""scripts/bench.py end to end with a fake LLM (no XPU): the JSON it writes. Needs vLLM, and the checkpoint's
+tokenizer.model, which run_ergo.py loads at import; skipped elsewhere."""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+pytest.importorskip("vllm", reason="needs vLLM (Aurora frameworks module)")
+REPO = Path(__file__).resolve().parents[1]
+MODEL = os.environ.get("MODEL", "/lus/flare/projects/ModCon/ogokdemir/models/Ergo")
+pytestmark = pytest.mark.skipif(not os.path.isfile(f"{MODEL}/tokenizer.model"),
+                                reason=f"needs {MODEL}/tokenizer.model")
+
+
+class FakeLLM:
+    """Returns max_tokens zeros per prompt and takes 0.1 ms per token, so latencies are positive."""
+
+    def __init__(self, **kwargs):
+        pass
+
+    def generate(self, prompts, params, use_tqdm=False):
+        time.sleep(1e-4 * params.max_tokens)
+        return [SimpleNamespace(outputs=[SimpleNamespace(token_ids=[0] * params.max_tokens)]) for _ in prompts]
+
+
+@pytest.fixture
+def bench(monkeypatch, tmp_path):
+    """bench.main() with the fake LLM; run() returns the JSON it wrote."""
+    monkeypatch.syspath_prepend(str(REPO / "scripts"))
+    import bench
+
+    monkeypatch.setattr(bench, "LLM", FakeLLM)
+    out = tmp_path / "bench.json"
+
+    def run():
+        monkeypatch.setattr(sys, "argv", ["bench.py", "--out", str(out), "--batches", "1", "--prefill-lens", ""])
+        bench.main()
+        return json.loads(out.read_text())
+
+    bench.run = run
+    return bench
+
+
+def test_bench_records_a_plugin_from_before_version_numbers(bench, monkeypatch):
+    """Copilot: benchmarking a plugin checkout without __version__ raised after the model had started."""
+    monkeypatch.delattr(bench.vllm_ergo_xpu, "__version__")
+    res = bench.run()
+    assert res["versions"]["vllm_ergo_xpu"] is None and res["plugin"]["version"] is None
+    assert res["decode"][0]["batch"] == 1  # and the benchmark ran
